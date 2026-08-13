@@ -16,6 +16,22 @@ user-selected work directory and are not stored in this repository.
 Frames, full banks, PSD collections, precomputed kernels, databases, and
 generated maps are deliberately excluded. No example binds `/tmp`.
 
+## Local installation and Condor
+
+The examples default to a shared installation at `$HOME/local` and do not
+require Apptainer. Before generating or submitting a DAG, use:
+
+```bash
+export PATH="$HOME/local/bin:$PATH"
+export PYTHONPATH="$HOME/local/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
+export LD_LIBRARY_PATH="$HOME/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+For Condor, `$HOME/local` and the work directory must be mounted at the same
+paths on every execute node. The submit files propagate these three paths.
+They contain no `MY.SingularityImage`, `SINGULARITY_BINDPATH`, or
+`APPTAINER_BINDPATH` when `container_mode = none`.
+
 DAG node names start with the executable name, for example
 `gstlal_inspiral_inj_0000`, `gstlal_inspiral_calc_snr_0000`, and
 `sph_skymap_from_calc_snr_0000`.

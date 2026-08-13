@@ -4,6 +4,13 @@
 import contextlib
 import os
 
+
+def _without_container_paths(value):
+	return ":".join(
+		item for item in str(value or "").split(":")
+		if item and ".singularity.d" not in item and ".apptainer.d" not in item
+	)
+
 def _quote_condor_env(value):
 	return str(value).replace('"', '\\"')
 
@@ -34,13 +41,27 @@ def condor_options_from_config(cp, dag_dir, default_request_cpus="1", default_re
 	container_mode, container_image = _container_settings(condor_opts)
 	container_bind_paths = condor_opts.pop("container_bind_paths", "").strip()
 	extra_environment = condor_opts.pop("extra_environment", "").strip()
+	install_prefix = os.path.abspath(os.path.expanduser(condor_opts.pop("install_prefix", "").strip())) if condor_opts.get("install_prefix", "").strip() else ""
+	python_site_packages = condor_opts.pop("python_site_packages", "").strip()
+	if install_prefix and not python_site_packages:
+		python_site_packages = os.path.join(install_prefix, "lib", "python3", "dist-packages")
+	elif python_site_packages:
+		python_site_packages = os.path.abspath(os.path.expanduser(python_site_packages))
+	os.makedirs(os.path.join(dag_dir, "matplotlib"), exist_ok=True)
 
 	env = [
 		"GST_REGISTRY_UPDATE=no",
 		"HDF5_USE_FILE_LOCKING=FALSE",
 		"MPLBACKEND=Agg",
-		"MPLCONFIGDIR=/tmp/sphradiometer-matplotlib-$USER",
+		f"MPLCONFIGDIR={os.path.join(dag_dir, 'matplotlib')}",
 	]
+	if install_prefix:
+		env.extend((
+			f"PATH={os.path.join(install_prefix, 'bin')}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+			f"LD_LIBRARY_PATH={os.path.join(install_prefix, 'lib')}:{_without_container_paths(os.environ.get('LD_LIBRARY_PATH', ''))}",
+		))
+	if python_site_packages:
+		env.append(f"PYTHONPATH={python_site_packages}")
 	if container_mode != "none" and container_bind_paths:
 		env.append(f"SINGULARITY_BINDPATH={container_bind_paths}")
 		env.append(f"APPTAINER_BINDPATH={container_bind_paths}")

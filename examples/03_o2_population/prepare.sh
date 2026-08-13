@@ -19,7 +19,10 @@ echo "Large inputs and products remain under $work"
 echo "If frame_cache_file is empty, authenticated datafind/OSDF access is required."
 echo "Alternatively pre-download frames and set data_settings.frame_cache_file."
 cd "$work"
-gstlal_generate_inspiral_pipe_dag --config o2_population.ini --stage gstlal --copy
+env -u SINGULARITY_CONTAINER -u APPTAINER_CONTAINER \
+  -u SINGULARITY_BINDPATH -u APPTAINER_BINDPATH \
+  gstlal_generate_inspiral_pipe_dag \
+    --config o2_population.ini --stage gstlal --copy
 mapfile -t dags < <(find "$work" -maxdepth 1 -name '*.dag' -type f -print)
 if [[ ${#dags[@]} -eq 0 ]]; then
   echo "GstLAL generation completed but produced no top-level DAG" >&2

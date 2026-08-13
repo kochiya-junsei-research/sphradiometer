@@ -17,8 +17,11 @@ replacing the original waveform by an SVD approximation.
 ./prepare.sh /path/to/work
 ```
 
-Edit the copied configuration, then run its printed commands. Generated noise
-frames, PSD, SVD banks, SNR series, and maps stay in the work directory.
+The default installation prefix is `$HOME/local`; override it with
+`SPHRADIOMETER_PREFIX=/shared/path`. The generated submit files use executable
+paths resolved from that prefix or `PATH`, propagate its Python/library paths,
+and contain no container directives. Generated noise frames, PSD, SVD banks,
+SNR series, precalcs, and maps stay in the work directory.
 
 The small `inputs/` XML files are generated from one real bank row and are
 tracked so the example is reproducible. `make_exact_inputs.py` documents how

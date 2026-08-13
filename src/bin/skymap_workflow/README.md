@@ -28,6 +28,21 @@ rotations.
 
 ## Combined precompute and event DAG
 
+For a shared local installation with no Apptainer, configure:
+
+```ini
+[condor]
+container_mode = none
+container_image =
+container_bind_paths =
+install_prefix = /home/USERNAME/local
+python_site_packages = /home/USERNAME/local/lib/python3/dist-packages
+```
+
+The prefix and work directory must be visible at the same paths on every
+Condor execute node. The generator propagates `PATH`, `PYTHONPATH`, and
+`LD_LIBRARY_PATH`; it emits no container attributes or bind variables.
+
 Copy either `example_injections.ini` or
 `example_noise_candidates.ini`.  Add a `[precompute]` section and run:
 

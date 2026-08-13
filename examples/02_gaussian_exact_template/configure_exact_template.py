@@ -5,6 +5,7 @@ import configparser
 import math
 import os
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -16,7 +17,14 @@ def quote(value):
     return shlex.quote(str(value))
 
 
-def write_submit(path, executable, arguments, cpus=1, memory="4GB", disk="4GB"):
+def without_container_paths(value):
+    return ":".join(
+        item for item in str(value or "").split(":")
+        if item and ".singularity.d" not in item and ".apptainer.d" not in item
+    )
+
+
+def write_submit(path, executable, arguments, environment, cpus=1, memory="4GB", disk="4GB"):
     path.write_text(f"""universe = vanilla
 notification = never
 accounting_group = $(accounting_group)
@@ -30,9 +38,8 @@ log = logs/workflow.$(Cluster).log
 request_cpus = {cpus}
 request_memory = {memory}
 request_disk = {disk}
-MY.SingularityImage = "$(container_image)"
 transfer_executable = False
-environment = "GSTLAL_FIR_WHITEN=1 GST_REGISTRY_UPDATE=no MPLBACKEND=Agg MPLCONFIGDIR=$(work)/matplotlib SINGULARITY_BINDPATH=/home,/data APPTAINER_BINDPATH=/home,/data"
+environment = "{environment}"
 queue
 """, encoding="utf-8")
 
@@ -59,7 +66,13 @@ def main():
     for name in ("logs", "frames", "svd", "calc_snr", "calc_snr/tmp", "precalc", "outputs", "matplotlib"):
         (work / name).mkdir(exist_ok=True)
 
-    image = Path(cp["workflow"]["container_image"])
+    configured_prefix = cp["workflow"].get("install_prefix", "").strip()
+    if not configured_prefix:
+        raise ValueError("[workflow] install_prefix is required for local execution")
+    prefix = Path(configured_prefix).expanduser().resolve()
+    python_site = Path(cp["workflow"].get(
+        "python_site_packages", str(prefix / "lib/python3/dist-packages")
+    )).expanduser().resolve()
     configured_psd = cp["inputs"].get("reference_psd", "").strip()
     psd = Path(configured_psd) if configured_psd else work / "reference_psd.xml.gz"
     injection = Path(cp["inputs"]["injection_xml"])
@@ -68,7 +81,7 @@ def main():
     common_bank = cp["inputs"].get("template_bank", "").strip()
     for ifo in instruments:
         banks[ifo] = Path(cp["inputs"].get(f"template_bank_{ifo}", common_bank))
-    required = [image, injection, *banks.values()]
+    required = [injection, *banks.values()]
     if configured_psd:
         required.append(psd)
     else:
@@ -94,9 +107,25 @@ def main():
     acct = cp["workflow"]["accounting_group"]
     user = cp["workflow"]["accounting_group_user"]
     common_vars = (
-        f'work="{work}" container_image="{image}" '
-        f'accounting_group="{acct}" accounting_group_user="{user}"'
+        f'work="{work}" accounting_group="{acct}" accounting_group_user="{user}"'
     )
+    path = f"{prefix / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    environment = " ".join((
+        "GSTLAL_FIR_WHITEN=1",
+        "GST_REGISTRY_UPDATE=no",
+        "MPLBACKEND=Agg",
+        f"MPLCONFIGDIR={work / 'matplotlib'}",
+        f"PATH={path}",
+        f"LD_LIBRARY_PATH={prefix / 'lib'}:{without_container_paths(os.environ.get('LD_LIBRARY_PATH', ''))}",
+        f"PYTHONPATH={python_site}",
+    ))
+
+    def program(name):
+        candidate = prefix / "bin" / name
+        resolved = candidate if candidate.is_file() else shutil.which(name, path=path)
+        if not resolved:
+            raise FileNotFoundError(f"cannot find executable {name} in {prefix / 'bin'} or PATH")
+        return str(resolved)
 
     dag = []
     psd_parent = None
@@ -110,11 +139,11 @@ def main():
             psd_files.append(output)
             asd = cp["inputs"]["virgo_asd" if ifo.startswith("V") else "aligo_asd"]
             args = f"--instrument {ifo} --output {quote(output)} --df 0.25 --type ASD {quote(asd)}"
-            write_submit(work / f"{node}.sub", "/usr/bin/gstlal_psd_xml_from_asd_txt", args, 1, "1GB", "1GB")
+            write_submit(work / f"{node}.sub", program("gstlal_psd_xml_from_asd_txt"), args, environment, 1, "1GB", "1GB")
             dag += [f"JOB {node} {node}.sub", f"VARS {node} {common_vars} macronodename=\"{node}\""]
         psd_parent = "ligolw_add_reference_psd_0000"
         args = " ".join(quote(path) for path in psd_files) + f" --output {quote(psd)}"
-        write_submit(work / f"{psd_parent}.sub", "/usr/bin/ligolw_add", args, 1, "1GB", "1GB")
+        write_submit(work / f"{psd_parent}.sub", program("ligolw_add"), args, environment, 1, "1GB", "1GB")
         dag += [f"JOB {psd_parent} {psd_parent}.sub",
                 f"VARS {psd_parent} {common_vars} macronodename=\"{psd_parent}\"",
                 f"PARENT {' '.join(psd_nodes)} CHILD {psd_parent}"]
@@ -141,8 +170,8 @@ def main():
             f"--template-bank {quote(banks[ifo])} "
             f"--write-svd-bank {quote(work / 'svd' / (ifo + '-0000_SVD.xml.gz'))}"
         )
-        write_submit(work / f"{fake}.sub", "/usr/bin/gstlal_fake_frames", fake_args, 1, "4GB")
-        write_submit(work / f"{svd}.sub", "/usr/bin/gstlal_svd_bank", svd_args, 1, "4GB")
+        write_submit(work / f"{fake}.sub", program("gstlal_fake_frames"), fake_args, environment, 1, "4GB")
+        write_submit(work / f"{svd}.sub", program("gstlal_svd_bank"), svd_args, environment, 1, "4GB")
         dag += [f"JOB {fake} {fake}.sub", f"VARS {fake} {common_vars} macronodename=\"{fake}\""]
         dag += [f"JOB {svd} {svd}.sub", f"VARS {svd} {common_vars} macronodename=\"{svd}\""]
 
@@ -150,8 +179,8 @@ def main():
         dag += [f"PARENT {psd_parent} CHILD {' '.join(fake_nodes + svd_nodes)}"]
 
     cache = "lal_path2cache_0000"
-    cache_cmd = f"-c \"find {quote(work / 'frames')} -name '*.gwf' -print | /usr/bin/lal_path2cache > {quote(work / 'frame.cache')}\""
-    write_submit(work / f"{cache}.sub", "/bin/bash", cache_cmd, 1, "1GB", "1GB")
+    cache_cmd = f"-c \"find {quote(work / 'frames')} -name '*.gwf' -print | {quote(program('lal_path2cache'))} > {quote(work / 'frame.cache')}\""
+    write_submit(work / f"{cache}.sub", program("bash"), cache_cmd, environment, 1, "1GB", "1GB")
     dag += [f"JOB {cache} {cache}.sub", f"VARS {cache} {common_vars} macronodename=\"{cache}\"",
             f"PARENT {' '.join(fake_nodes)} CHILD {cache}"]
 
@@ -165,7 +194,7 @@ def main():
         f"--injections {quote(injection)} --coincidence-threshold 0.005 --singles-threshold inf "
         "--min-instruments 1 --control-peak-time 0 --ht-gate-threshold inf --fir-stride 1"
     )
-    write_submit(work / f"{search}.sub", "/usr/bin/gstlal_inspiral", search_args, 4, "8GB", "8GB")
+    write_submit(work / f"{search}.sub", program("gstlal_inspiral"), search_args, environment, 4, "8GB", "8GB")
     dag += [f"JOB {search} {search}.sub", f"VARS {search} {common_vars} macronodename=\"{search}\"",
             f"PARENT {cache} {' '.join(svd_nodes)} CHILD {search}"]
 
@@ -178,7 +207,7 @@ def main():
         f"--row-counts 1 --outdir {quote(work / 'calc_snr')} --tmp-space {quote(work / 'calc_snr' / 'tmp')} "
         f"--complex --fir-stride 1 --injections {quote(injection)}"
     )
-    write_submit(work / f"{calc}.sub", "/usr/bin/gstlal_inspiral_calc_snr", calc_args, 2, "16GB", "8GB")
+    write_submit(work / f"{calc}.sub", program("gstlal_inspiral_calc_snr"), calc_args, environment, 2, "16GB", "8GB")
     dag += [f"JOB {calc} {calc}.sub", f"VARS {calc} {common_vars} macronodename=\"{calc}\"",
             f"PARENT {search} CHILD {calc}"]
 
@@ -187,7 +216,7 @@ def main():
     pre_args = (f"--output-dir {quote(work / 'precalc')} --instruments {','.join(instruments)} "
                 f"--combination {combo} --precalc-len {cp['skymap'].get('precalc_len', '438')} "
                 "--delta-t 0.00048828125 --reuse-existing")
-    write_submit(work / f"{pre}.sub", "/usr/bin/sph_skymap_precompute.py", pre_args, 2, "6GB", "4GB")
+    write_submit(work / f"{pre}.sub", program("sph_skymap_precompute.py"), pre_args, environment, 2, "6GB", "4GB")
     dag += [f"JOB {pre} {pre}.sub", f"VARS {pre} {common_vars} macronodename=\"{pre}\""]
 
     sky = "sph_skymap_from_calc_snr_0000"
@@ -200,7 +229,7 @@ def main():
         f"--output-png {quote(work / 'outputs' / 'skymap.png')} "
         f"--ra-deg {cp['skymap']['ra_deg']} --dec-deg {cp['skymap']['dec_deg']} --contour 50 90 --timing"
     )
-    write_submit(work / f"{sky}.sub", "/usr/bin/sph_skymap_from_calc_snr.py", sky_args, 2, "8GB", "4GB")
+    write_submit(work / f"{sky}.sub", program("sph_skymap_from_calc_snr.py"), sky_args, environment, 2, "8GB", "4GB")
     dag += [f"JOB {sky} {sky}.sub", f"VARS {sky} {common_vars} macronodename=\"{sky}\"",
             f"PARENT {calc} {pre} CHILD {sky}"]
     (work / "exact_template.dag").write_text("\n".join(dag) + "\n", encoding="utf-8")

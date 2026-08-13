@@ -10,6 +10,11 @@ banks, and recovery:
 ./prepare.sh /path/to/work /path/to/work/o2_population.ini
 ```
 
+This configuration is local/native: `container_bind_paths` is empty. Run the
+generator from the installed GstLAL environment. The wrapper removes inherited
+Apptainer/Singularity variables so an enclosing interactive container cannot
+silently leak into the generated Condor submit files.
+
 If the config has no usable `frame_cache_file`, the wrapper explains that the
 user must either obtain authenticated datafind/OSDF access or pre-download the
 frames and configure a local cache. Large inputs and products remain in the
