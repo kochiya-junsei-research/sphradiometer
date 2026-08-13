@@ -42,32 +42,21 @@
 
 
 COMPLEX16TimeSeries *get_complex16series_from_cache(const char *, const char *);
-COMPLEX16Sequence *convert_TimeSeries2Sequence(COMPLEX16TimeSeries *);
-void preprocess_SNRTimeSeries(COMPLEX16TimeSeries **, COMPLEX16Sequence **, int);
+void preprocess_SNRTimeSeries(COMPLEX16TimeSeries **, int);
 long precalculated_TimeSeries_length(long, double);
 double **transpose_matrix(double **, int, int);
 
 struct sh_series *sh_series_log_uniformsky_prior(int);
 
 int correlator_network_plan_mult_by_projection(struct correlator_network_plan_fd *, double, double, double **);
-int correlator_network_plan_mult_by_projection_gmst(struct correlator_network_plan_fd *, double, double, double, double **);
-int correlator_network_plan_mult_by_projection_gmst_frame(struct correlator_network_plan_fd *, double, double, double, double, double **);
-int correlator_network_plan_conj_delay_product(struct correlator_network_plan_fd *);
-struct autocorrelator_network_plan_fd *autocorrelator_network_plan_fd_new(const struct instrument_array *, double, double, double **, int, int);
-struct autocorrelator_network_plan_fd *autocorrelator_network_plan_fd_set_l(struct autocorrelator_network_plan_fd *, unsigned);
-void autocorrelator_network_plan_fd_free(struct autocorrelator_network_plan_fd *);
-
-int generate_alm_skys(struct sh_series **, struct sh_series **, struct correlator_network_plan_fd *, struct correlator_network_plan_fd *, struct autocorrelator_network_plan_fd *, struct autocorrelator_network_plan_fd *, COMPLEX16TimeSeries **, COMPLEX16Sequence **, struct sh_series *);
-int generate_alm_skys_options(struct sh_series **, struct sh_series **, struct correlator_network_plan_fd *, struct correlator_network_plan_fd *, struct autocorrelator_network_plan_fd *, struct autocorrelator_network_plan_fd *, COMPLEX16TimeSeries **, COMPLEX16Sequence **, struct sh_series *, double, int, double, double, double, int);
+int generate_alm_skys(struct sh_series **, struct sh_series **, struct correlator_network_plan_fd *, struct correlator_network_plan_fd *, COMPLEX16TimeSeries **, struct sh_series *);
 
 int read_precalc_time_series_length(unsigned int *, char *);
 struct sh_series *read_precalc_logprior(char *);
 struct correlator_network_baselines *read_precalc_correlator_network_baselines(const struct instrument_array *, char *);
 int read_precalc_correlator_network_plan_fd(struct correlator_network_plan_fd *, struct correlator_network_plan_fd *, const struct correlator_network_baselines *, int, char *);
-int read_precalc_autocorrelator_network_plan_fd(struct autocorrelator_network_plan_fd *, struct autocorrelator_network_plan_fd *, const struct instrument_array *, int, char *);
 
 int make_precalc_directories(char *, int);
 int write_precalc_time_series_length(unsigned int, char *);
 int write_precalc_logprior(const struct sh_series *, char *);
 int write_precalc_correlator_network_plan_fd(const struct correlator_network_plan_fd *, const struct correlator_network_plan_fd *, char *);
-int write_precalc_autocorrelator_network_plan_fd(const struct autocorrelator_network_plan_fd *, const struct autocorrelator_network_plan_fd *, char *);

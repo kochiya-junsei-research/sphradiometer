@@ -8,6 +8,7 @@ TESTS = \
 	deriv_validate \
 	extremize_validate \
 	healpy_validate.py \
+	paper_validate \
 	product_validate \
 	rotation_validate \
 	sh_series_validate \
@@ -18,6 +19,7 @@ check_PROGRAMS = \
 	correlator_validate \
 	deriv_validate \
 	extremize_validate \
+	paper_validate \
 	product_validate \
 	rotation_validate \
 	sh_series_validate \
@@ -45,6 +47,11 @@ extremize_validate_SOURCES = extremize_validate.c
 extremize_validate_CFLAGS = $(AM_CFLAGS) $(FFTW_CFLAGS) $(GSL_CFLAGS) $(LAL_CFLAGS) $(LALSIMULATION_CFLAGS)
 extremize_validate_LDFLAGS = $(AM_LDFLAGS) $(FFTW_LIBS) $(GSL_LIBS) $(LAL_LIBS) $(LALSIMULATION_LIBS)
 extremize_validate_LDADD = ../src/lib/libsphradiometer.la ../src/lib/libsphradiometerdiag.la
+
+paper_validate_SOURCES = paper_validate.c
+paper_validate_CFLAGS = $(AM_CFLAGS) $(LAL_CFLAGS) $(LALSIMULATION_CFLAGS)
+paper_validate_LDFLAGS = $(AM_LDFLAGS) $(LAL_LIBS) $(LALSIMULATION_LIBS)
+paper_validate_LDADD = ../src/lib/libsphinspiralskymap.la ../src/lib/libsphradiometer.la
 
 gsl_validate_SOURCES = gsl_validate.c
 gsl_validate_CFLAGS = $(AM_CFLAGS) $(GSL_CFLAGS)

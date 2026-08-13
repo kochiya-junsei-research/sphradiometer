@@ -1,67 +1,8 @@
 #!/usr/bin/env python3
-"""Shared helpers for exploratory sphradiometer skymap workflows."""
+"""Shared HTCondor helpers for the harmonic skymap workflows."""
 
 import contextlib
 import os
-
-import numpy as np
-import ligolw.utils
-from lalmetaio import series as lalseries
-from sphradiometer import sphradiometer as sph
-
-
-class ArrayPSD:
-	"""Wrapper with the .psd attribute expected by RapidLocalization."""
-
-	def __init__(self, values):
-		values = np.asarray(values, dtype=float)
-		self.psd = sph.new_double_array(len(values))
-		for i, value in enumerate(values):
-			sph.double_array_setitem(self.psd, i, float(value))
-
-	def __del__(self):
-		if getattr(self, "psd", None) is not None:
-			sph.delete_double_array(self.psd)
-			self.psd = None
-
-
-def load_relative_psd_weights(psd_xml, instruments, length, sample_rate, mode):
-	"""Return detector weights normalized by the network median per bin."""
-
-	doc = ligolw.utils.load_filename(psd_xml)
-	raw_psds = lalseries.read_psd_xmldoc(doc)
-	freqs = np.abs(np.fft.fftfreq(length, d=1.0 / sample_rate))
-	values = {}
-
-	for ifo in instruments:
-		psd = raw_psds[ifo]
-		psd_freq = psd.f0 + np.arange(len(psd.data.data)) * psd.deltaF
-		psd_data = np.asarray(psd.data.data, dtype=float)
-		good = np.isfinite(psd_data) & (psd_data > 0)
-		if not np.any(good):
-			raise ValueError(f"PSD for {ifo} has no positive finite samples")
-		interp = np.interp(
-			freqs,
-			psd_freq[good],
-			psd_data[good],
-			left=psd_data[good][0],
-			right=psd_data[good][-1],
-		)
-		if mode == "flat":
-			interp = np.ones_like(interp)
-		elif mode == "asd":
-			interp = np.sqrt(interp)
-		elif mode == "psd":
-			pass
-		else:
-			raise ValueError(f"unknown PSD weighting mode: {mode}")
-		values[ifo] = interp
-
-	stack = np.vstack([values[ifo] for ifo in instruments])
-	median = np.median(stack, axis=0)
-	median[~np.isfinite(median) | (median <= 0)] = 1.0
-	return {ifo: ArrayPSD(values[ifo] / median) for ifo in instruments}
-
 
 def _quote_condor_env(value):
 	return str(value).replace('"', '\\"')

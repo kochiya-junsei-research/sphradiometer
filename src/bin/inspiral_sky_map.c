@@ -26,12 +26,7 @@
  */
 
 
-#include <complex.h>
-#include <fftw3.h>
 #include <getopt.h>
-#include <gsl/gsl_complex_math.h>
-#include <gsl/gsl_eigen.h>
-#include <gsl/gsl_math.h>
 #include <math.h>
 #include <sphradiometer/inspiral_sky_map.h>
 #include <sphradiometer/instrument.h>
@@ -58,7 +53,6 @@
 #include <lal/TimeSeries.h>
 #include <lal/XLALError.h>
 #include <lal/Units.h>
-#include <lal/Window.h>
 
 
 /*
@@ -73,10 +67,8 @@
 struct options {
 	struct instrument_array *instruments;
 	char *snr_cache;
-	char *noise_cache;
 	char **channels;
 	char *precalc_path;
-	char *psd_cache;
 	char *output_name;
 };
 
@@ -95,9 +87,7 @@ static struct options *command_line_options_new(void)
 		.instruments = instrument_array_new(0),
 		.snr_cache = NULL,
 		.channels = NULL,
-		.noise_cache = NULL,
 		.precalc_path = NULL,
-		.psd_cache = NULL,
 		.output_name = NULL,
 	};
 
@@ -134,10 +124,14 @@ static struct options *command_line_set_instrument(struct options *options, cons
 
 static int command_line_options_validate(struct options *options)
 {
-	/*
-	 * All OK.
-	 */
-
+	if(instrument_array_len(options->instruments) < 2) {
+		XLALPrintError("at least two --snr-channel arguments are required\n");
+		return -1;
+	}
+	if(!options->snr_cache || !options->precalc_path) {
+		XLALPrintError("--snr-cache and --precalc-path are required\n");
+		return -1;
+	}
 	return 0;
 }
 
@@ -166,9 +160,7 @@ struct options *command_line_parse(int argc, char *argv[])
 	struct option long_options[] = {
 		{"snr-cache",	required_argument,	NULL,	'A'},
 		{"snr-channel",	required_argument,	NULL,	'B'},
-		{"noise-cache",	required_argument,	NULL,	'C'},
 		{"precalc-path",	required_argument,	NULL,	'D'},
-		{"psd-cache",	required_argument,	NULL,	'E'},
 		{"output",		required_argument,	NULL,	'H'},
 		{"help",		no_argument,		NULL,	'h'},
 		{NULL,	0,	NULL,	0}
@@ -189,19 +181,9 @@ struct options *command_line_parse(int argc, char *argv[])
 		command_line_set_instrument(options, optarg);
 		break;
 
-	/* noise-cache */
-	case 'C':
-		options->noise_cache = optarg;
-		break;
-
 	/* precalc-path */
 	case 'D':
 		options->precalc_path = optarg;
-		break;
-
-	/* psd-cache */
-	case 'E':
-		options->psd_cache = optarg;
 		break;
 
 	/* output */
@@ -243,331 +225,6 @@ struct options *command_line_parse(int argc, char *argv[])
 /*
  * ============================================================================
  *
- *                                 Data Input
- *
- * ============================================================================
- */
-
-
-static COMPLEX16Sequence *get_complex16sequence_from_cache(
-	const char *cache_name,
-	const char *channel_name
-)
-{
-	char instrument[] = {channel_name[0], channel_name[1], '\0'};
-	LALCache *cache;
-	LALFrStream *stream;
-	COMPLEX16TimeSeries *data;
-	COMPLEX16Sequence *result;
-
-	/* construct stream */
-	cache = XLALCacheImport(cache_name);
-	if(!cache)
-		XLAL_ERROR_NULL(XLAL_EFUNC);
-	XLALCacheSieve(cache, 0, 0, instrument, NULL, NULL);
-	if(cache->length != 1) {
-		XLALPrintError("error: cache must contain exactly 1 file for instrument %s", instrument);
-		XLALDestroyCache(cache);
-		XLAL_ERROR_NULL(XLAL_EDATA);
-	}
-	stream = XLALFrStreamCacheOpen(cache);
-	XLALDestroyCache(cache);
-	if(!stream)
-		XLAL_ERROR_NULL(XLAL_EFUNC);
-
-	/* turn on checking for missing data */
-	stream->mode = LAL_FR_STREAM_VERBOSE_MODE;
-
-	/* get data */
-	data = XLALFrFileReadCOMPLEX16TimeSeries(stream->file, channel_name, 0);
-
-	/* check for gaps and close */
-	XLALFrStreamClose(stream);
-
-	/* error checking */
-	if(!data)
-		XLAL_ERROR_NULL(XLAL_EFUNC);
-
-	{
-	char *s = XLALGPSToStr(NULL, &data->epoch);
-	fprintf(stderr, "%s: loaded \"%s\" at %s s, duration=%g s (%d samples)\n", instrument, data->name, s, data->data->length * data->deltaT, data->data->length);
-	XLALFree(s);
-	}
-	result = data->data;
-	data->data = NULL;
-	XLALDestroyCOMPLEX16TimeSeries(data);
-
-	/* done */
-	return result;
-}
-
-
-static double *get_PSD_from_cache(
-	const char *cache_name,
-	const char *channel_name,
-	unsigned length
-)
-{
-	char channel[3];
-	char instrument[] = {channel_name[0], channel_name[1], '\0'};
-	double *data = malloc(length * sizeof(*data));
-	FILE *fp = fopen(cache_name, "r");
-
-	if(!fp) {
-		fprintf(stderr, "file open error\n");
-		return NULL;
-	}
-
-	/* count # of characters */
-	int n = 0;
-	while(fgetc(fp) != EOF)
-		n++;
-	fseek(fp, 0, SEEK_SET);
-
-	/* read data */
-	char filepath[n];
-	while(fscanf(fp, "%s %s", channel, filepath) != EOF) {
-		if(strcmp(channel, instrument) == 0) {
-			unsigned i;
-			FILE *fpp = fopen(filepath, "r");
-			for(i = 0; i < length; i++)
-				fscanf(fpp, "%lf", &data[i]);
-			fclose(fpp);
-		}
-	}
-
-	fclose(fp);
-	return data;
-}
-
-
-void PSD_times_sqrt_AutoCorrelation(double *psd, COMPLEX16Sequence *series)
-{
-	int i;
-	complex double *fseries;
-	complex double *cpy;
-	fftw_plan fftplan;
-
-	/* fourier transform */
-	cpy = malloc(series->length * sizeof(*cpy));
-	memcpy(cpy, series->data, series->length * sizeof(*cpy));
-	fseries = malloc(series->length * sizeof(*fseries));
-	fftplan = correlator_ctseries_to_fseries_plan(series->data, fseries, series->length);
-	memcpy(series->data, cpy, series->length * sizeof(*cpy));
-	free(cpy);
-	correlator_ctseries_to_fseries(fftplan);
-
-	/* multiply */
-	for(i = 0; i < (int) series->length; i++)
-		psd[i] *= sqrt(cabs(fseries[i]));
-}
-
-
-static double *make_one_line(double **mat, int n_det, int length)
-{
-	int i, j;
-	double *vec = malloc(n_det * length * sizeof(*vec));
-
-	for(i = 0; i < n_det; i++)
-		for(j = 0; j < length; j++)
-			vec[i + n_det * j] = mat[i][j];
-
-	return vec;
-}
-
-
-/*
- * ============================================================================
- *
- *                                Whitening
- *
- * ============================================================================
- */
-
-
-static int threshold(complex double *series, complex double *noise, int length, double threshold)
-{
-	int i;
-
-	/* 0.560964 = 10^3 * "numerical error" */
-	int k = 0;
-	for(i = 0; i < length; i++)
-		//if(cabs(*noise++) < 0.560964)
-		//if(cabs(*noise++) < 1.28791e-13)
-		if(cabs(*noise++) < threshold){
-			series[i] = 0;
-			k += 1;
-		}
-	/*FIXME: numerical error would depend on emvironment and data length */
-	fprintf(stderr, "\nk = %d\nlength = %d\nratio = %g\n\n", k, length, 100. * k / length);
-
-	return 0;
-}
-
-
-gsl_matrix_complex *AutoCorrelation2Covariance(COMPLEX16Sequence *nseries, int length)
-{
-	/* The diagonal components of the covariant matrix must be one.  If the
-	 * data length is in even, the center of template auto-correlation
-	 * cannot be obtained as 1. */
-	if((length & 1) == 0){
-		fprintf(stderr, "data length must be odd\n");
-		return NULL;
-	}
-
-	int i, j;
-	gsl_matrix_complex *cov = gsl_matrix_complex_calloc(length, length);
-
-	/* upper half of covariance matrix */
-	for(i = 0; i < length / 2; i++)
-		for(j = 0; j < (length / 2 + 1 + i); j++)
-			gsl_matrix_complex_set(cov, i, j, gsl_complex_rect(creal(nseries->data[length / 2 - i + j]), cimag(nseries->data[length / 2 - i + j])));
-	/* lower half of covariance matrix */
-	for(i = 0; i < length / 2 + 1; i++)
-		for(j = i; j < length; j++)
-			gsl_matrix_complex_set(cov, length / 2 + i, j, gsl_complex_rect(creal(nseries->data[- i + j]), cimag(nseries->data[- i + j])));
-
-	return cov;
-}
-
-
-complex double *gsl_matrix_complex_column_series(gsl_matrix_complex *mat, int i)
-{
-	int j;
-	complex double *column = malloc(mat->size1 * sizeof(*column));
-
-	for(j = 0; j < (int) mat->size1; j++)
-		column[j] = gsl_matrix_complex_get(mat, j, i);
-
-	return column;
-}
-
-
-double *convert_gsl_vector2array(gsl_vector *vector)
-{
-	int i;
-	double *result = malloc(vector->size * sizeof(*result));
-
-	for(i = 0; i < (int) vector->size; i++)
-		result[i] = gsl_vector_get(vector, i);
-
-	return result;
-}
-
-
-complex double **convert_gsl_matrix_complex2columns(gsl_matrix_complex *mat)
-{
-	/* the index of the input point to the rows, but the index of the
-	 * output point to the columns */
-	int i;
-	complex double **result = malloc(mat->size2 * sizeof(*result));
-
-	for(i = 0; i < (int) mat->size2; i++)
-		result[i] = gsl_matrix_complex_column_series(mat, i);
-
-	return result;
-}
-
-
-complex double inner_product(complex double *a, complex double *b, int length)
-{
-	int i;
-	complex double prod = 0;
-
-	for(i = 0; i < length; i++)
-		prod += *a++ * conj(*b++);
-
-	return prod;
-}
-
-
-static int add_series(complex double *dest, complex double *a, complex double scale, int length)
-{
-	int i;
-
-	for(i = 0; i < length; i++)
-		dest[i] += a[i] * scale;
-
-	return 0;
-}
-
-
-static int eigens_from_AutoCorrelation(gsl_vector *eval, gsl_matrix_complex *evec, COMPLEX16Sequence *nseries, int length)
-{
-	/* initialize */
-	gsl_matrix_complex *cov = AutoCorrelation2Covariance(nseries, length);
-	if(!cov) {
-		fprintf(stderr, "failure of making covariant matrix from template auto-correlaiton");
-		return 1;
-	}
-	gsl_eigen_hermv_workspace *w = gsl_eigen_hermv_alloc(length);
-
-	/* get eigen systems.  NOTE: The covariance matrix is broken to get
-	 * eigenvalues and eigenvectors. */
-	gsl_eigen_hermv(cov, eval, evec, w);
-
-	/* free */
-	gsl_eigen_hermv_free(w);
-	gsl_matrix_complex_free(cov);
-
-	return 0;
-}
-
-
-static int KLwhiten(COMPLEX16TimeSeries *series, COMPLEX16Sequence *nseries)
-{
-	int i, imax;
-	double sumeval;
-	double *eval;
-	complex double **evec_columns;
-	gsl_vector *eval_gsl = gsl_vector_alloc(series->data->length);
-	gsl_matrix_complex *evec_gsl = gsl_matrix_complex_alloc(series->data->length, series->data->length);
-	complex double *result = calloc(series->data->length, sizeof(*result));
-
-	/* get eigens */
-	if(eigens_from_AutoCorrelation(eval_gsl, evec_gsl, nseries, series->data->length)) {
-		gsl_matrix_complex_free(evec_gsl);
-		gsl_vector_free(eval_gsl);
-		return 1;
-	}
-	gsl_eigen_hermv_sort(eval_gsl, evec_gsl, GSL_EIGEN_SORT_ABS_DESC);
-
-	/* convert gsl to series */
-	eval = convert_gsl_vector2array(eval_gsl);
-	evec_columns = convert_gsl_matrix_complex2columns(evec_gsl);
-	gsl_matrix_complex_free(evec_gsl);
-	gsl_vector_free(eval_gsl);
-
-	/* If data does not have numerical errors, then abs(sumeval) ==
-	 * series->data->length is satisfied.  Since real data has the
-	 * numerical errors, the broken point have to be found. */
-	imax = 0;
-	sumeval = 0;
-	do {
-		sumeval += eval[imax++];
-	} while(fabs(sumeval) < (double) series->data->length);
-	fprintf(stderr, "cutoff index: %d\n", imax - 1);
-
-	/* KL whiten */
-	for(i = 0; i < imax; i++) {
-		add_series(result, evec_columns[i], inner_product(series->data->data, evec_columns[i], (int) series->data->length) / sqrt(fabs(eval[i])), (int) series->data->length);
-	}
-
-	/* store result */
-	free(series->data->data);
-	series->data->data = result;
-
-	/* free */
-	free(eval);
-	free(evec_columns);
-
-	return 0;
-}
-
-
-/*
- * ============================================================================
- *
  *                                Entry Point
  *
  * ============================================================================
@@ -579,10 +236,7 @@ int main(int argc, char *argv[])
 	struct options *options;
 	struct correlator_network_baselines *baselines = NULL;
 	struct correlator_network_plan_fd *fdplansp = NULL, *fdplansn = NULL;
-	struct autocorrelator_network_plan_fd *fdautoplanp = NULL;
-	struct autocorrelator_network_plan_fd *fdautoplann = NULL;
 	COMPLEX16TimeSeries **series;
-	COMPLEX16Sequence **nseries;
 	double **psds = NULL;
 	struct sh_series *skyp;
 	struct sh_series *skyn;
@@ -605,8 +259,7 @@ int main(int argc, char *argv[])
 
 
 	series = malloc(instrument_array_len(options->instruments) * sizeof(*series));
-	nseries = malloc(instrument_array_len(options->instruments) * sizeof(*nseries));
-	if(!series || !nseries) {
+	if(!series) {
 		XLALPrintError("out of memory\n");
 		exit(1);
 	}
@@ -617,31 +270,7 @@ int main(int argc, char *argv[])
 			exit(1);
 		}
 	}
-	for(k = 0; k < instrument_array_len(options->instruments); k++) {
-		if(!options->noise_cache)
-			nseries[k] = convert_TimeSeries2Sequence(get_complex16series_from_cache(options->snr_cache, options->channels[k]));
-		else
-			nseries[k] = get_complex16sequence_from_cache(options->noise_cache, options->channels[k]);
-		if(!nseries[k]) {
-			XLALPrintError("failure loading auto-correlation data\n");
-			exit(1);
-		}
-	}
-
-
-	/*
-	 * Whitening
-	 */
-
-
-#if 0
-	for(k = 0; k < instrument_array_len(options->instruments); k++)
-		if(KLwhiten(series[k], nseries[k]))
-			exit(1);
-#endif
-
-
-	preprocess_SNRTimeSeries(series, nseries, instrument_array_len(options->instruments));
+	preprocess_SNRTimeSeries(series, instrument_array_len(options->instruments));
 
 
 	/*
@@ -650,33 +279,21 @@ int main(int argc, char *argv[])
 
 
 	struct stat statBuf;
-	if(instrument_array_len(options->instruments) > 1) {
-		if(stat(options->precalc_path, &statBuf)) {
-			/* read psds */
-			fprintf(stderr, "read psds\n");
+	if(stat(options->precalc_path, &statBuf)) {
+			/* Eq. (25) uses the unweighted projection matrix P. */
 			double **temp = malloc(instrument_array_len(options->instruments) * sizeof(*temp));
 			if(!temp) {
 				XLALPrintError("out of memory\n");
 				exit(1);
 			}
 			for(k = 0; k < instrument_array_len(options->instruments); k++) {
-				/* NOTE:  we force the flat PSD code path */
-				if(1 || !options->psd_cache) {
-					temp[k] = malloc(series[k]->data->length * sizeof(*temp[k]));
-					if(!temp[k]) {
-						XLALPrintError("failure allocating snr data\n");
-						exit(1);
-					}
-					for(int i = 0; i < (int) series[k]->data->length; i++)
-						temp[k][i] = 1.;
-				} else {
-					temp[k] = get_PSD_from_cache(options->psd_cache, options->channels[k], series[k]->data->length);
-					if(!temp[k]) {
-						XLALPrintError("failure loading snr data\n");
-						exit(1);
-					}
+				temp[k] = malloc(series[k]->data->length * sizeof(*temp[k]));
+				if(!temp[k]) {
+					XLALPrintError("failure allocating projection weights\n");
+					exit(1);
 				}
-				//PSD_times_sqrt_AutoCorrelation(temp[k], nseries[k]);
+				for(int i = 0; i < (int) series[k]->data->length; i++)
+					temp[k][i] = 1.;
 			}
 			psds = transpose_matrix(temp, instrument_array_len(options->instruments), series[0]->data->length);
 			for(k = 0; k < instrument_array_len(options->instruments); k++) {
@@ -711,13 +328,6 @@ int main(int argc, char *argv[])
 				exit(1);
 			}
 #endif
-			fprintf(stderr, "construct plans for auto-correlations\n");
-			fdautoplanp = autocorrelator_network_plan_fd_new(fdplansp->baselines->baselines[0]->instruments, +1, 0, psds, (int) fdplansp->plans[0]->delay_product->n, logprior->l_max);
-			fdautoplann = autocorrelator_network_plan_fd_new(fdplansn->baselines->baselines[0]->instruments, -1, 0, psds, (int) fdplansn->plans[0]->delay_product->n, logprior->l_max);
-			if(!fdautoplanp || !fdautoplann) {
-				fprintf(stderr, "memory error\n");
-				exit(1);
-			}
 #if 1
 			/* make directories to store pre-calculated objects */
 			if(make_precalc_directories(options->precalc_path, instrument_array_len(options->instruments))) {
@@ -739,12 +349,8 @@ int main(int argc, char *argv[])
 				fprintf(stderr, "can't save correlator network plan\n");
 				exit(1);
 			}
-			if(write_precalc_autocorrelator_network_plan_fd(fdautoplanp, fdautoplann, options->precalc_path)) {
-				fprintf(stderr, "can't save autocorrelator network plan\n");
-				exit(1);
-			}
 #endif
-		} else {
+	} else {
 			fprintf(stderr, "read precalculated objects\n");
 			unsigned int precalc_length;
 			if(read_precalc_time_series_length(&precalc_length, options->precalc_path)) {
@@ -763,65 +369,11 @@ int main(int argc, char *argv[])
 			fdplansp = malloc(sizeof(*fdplansp));
 			fdplansn = malloc(sizeof(*fdplansn));
 			read_precalc_correlator_network_plan_fd(fdplansp, fdplansn, baselines, series[0]->data->length, options->precalc_path);
-			fdautoplanp = malloc(sizeof(*fdautoplanp));
-			fdautoplann = malloc(sizeof(*fdautoplann));
-			read_precalc_autocorrelator_network_plan_fd(fdautoplanp, fdautoplann, options->instruments, series[0]->data->length, options->precalc_path);
-		}
-
-		gettimeofday(&t_start, NULL);
-		if(generate_alm_skys(&skyp, &skyn, fdplansp, fdplansn, fdautoplanp, fdautoplann, series, nseries, logprior)) {
-			fprintf(stderr, "generate_alm_skys error\n");
-			exit(1);
-		}
-	} else {
-		if(stat(options->precalc_path, &statBuf)) {
-			/* prepare pre-calculated objects */
-			logprior = sh_series_log_uniformsky_prior(correlator_baseline_power_l_max_naive(series[0]->data->length * series[0]->deltaT, series[0]->deltaT));
-			if(!logprior) {
-				exit(1);
-			}
-
-#if 1
-			/* make directories to store pre-calculated objects */
-			if(make_precalc_directories(options->precalc_path, instrument_array_len(options->instruments))) {
-				fprintf(stderr, "can't make precalculated directories\n");
-				exit(1);
-			}
-
-			/* save pre-calculated objects */
-			fprintf(stderr, "make precalculated objects\n");
-			if(write_precalc_time_series_length(series[0]->data->length, options->precalc_path)) {
-				fprintf(stderr, "can't save time series length\n");
-				exit(1);
-			}
-			if(write_precalc_logprior(logprior, options->precalc_path)) {
-				fprintf(stderr, "false write_precalc_logprior()\n");
-				exit(1);
-			}
-#endif
-		} else {
-			fprintf(stderr, "read precalculated objects\n");
-			unsigned int precalc_length;
-			if(read_precalc_time_series_length(&precalc_length, options->precalc_path)) {
-				fprintf(stderr, "can't read time series length\n");
-				exit(1);
-			}
-			if(series[0]->data->length != precalc_length) {
-				/* NOTE: series[0]->data->length in
-				 * precalculated objects must be equivalnt to
-				 * series[0]->data->length in this code */
-				fprintf(stderr, "time series length is inconsistent with that in precalculated objects.\n");
-				exit(1);
-			}
-			logprior = read_precalc_logprior(options->precalc_path);
-		}
-
-		/* For single detector case, the antenna Projection operator is
-		 * unity, that is, independent of the sky direction.  Thus, the
-		 * sky probability maps are equal to prior distribution. */
-		gettimeofday(&t_start, NULL);
-		skyp = sh_series_copy(logprior);
-		skyn = sh_series_copy(logprior);
+	}
+	gettimeofday(&t_start, NULL);
+	if(generate_alm_skys(&skyp, &skyn, fdplansp, fdplansn, series, logprior)) {
+		fprintf(stderr, "generate_alm_skys error\n");
+		exit(1);
 	}
 
 
@@ -860,10 +412,8 @@ int main(int argc, char *argv[])
 	}
 	for(k = 0; k < instrument_array_len(options->instruments); k++) {
 		XLALDestroyCOMPLEX16TimeSeries(series[k]);
-		XLALDestroyCOMPLEX16Sequence(nseries[k]);
 	}
 	free(series);
-	free(nseries);
 	sh_series_free(skyp);
 	sh_series_free(skyn);
 	sh_series_free(logprior);
@@ -872,8 +422,6 @@ int main(int argc, char *argv[])
 		 * simultaneously */
 		correlator_network_plan_fd_free(fdplansp);
 		correlator_network_plan_fd_free(fdplansn);
-		autocorrelator_network_plan_fd_free(fdautoplanp);
-		autocorrelator_network_plan_fd_free(fdautoplann);
 		correlator_network_baselines_free(baselines);
 	}
 	command_line_options_free(options);

@@ -6,8 +6,6 @@ import sys
 import tempfile
 import warnings
 
-from lal import series as lalseries
-import ligolw
 try:
 	from ligo.skymap import io as skymap_io
 except ImportError:
@@ -15,6 +13,9 @@ except ImportError:
 
 from . import sphradiometer as sph
 from . import healpix as sph_healpix
+
+
+PAPER_PROJECTION_L_MAX = 8
 
 
 #
@@ -61,42 +62,6 @@ class coeff_series(object):
 #
 # ==============================================================================
 #
-
-
-class flat_psd(object):
-	def __init__(self, length):
-		"""
-		Parameter
-		---------
-		length : int
-			psd length
-		"""
-		self.psd = sph.new_double_array(length)
-		for i in range(length):
-			sph.double_array_setitem(self.psd, i, 1)
-
-	def __del__(self):
-		sph.delete_double_array(self.psd)
-
-
-def transpose_psd_array(psds, length):
-	"""
-	Parameter
-	---------
-	psds : dict of e.g. flat_psd instances
-		key is detector prefix
-	length : int
-		psd length
-	"""
-	instruments = sorted(psds)
-
-	psds_array = sph.new_doublep_array(len(psds))
-	for i, ifo in enumerate(instruments):
-		sph.doublep_array_setitem(psds_array, i, psds[ifo].psd)
-	tpsds_array = sph.transpose_matrix(psds_array, len(psds), length)
-	sph.delete_doublep_array(psds_array)
-
-	return tpsds_array
 
 
 def unit_psd_array(instruments, length):
@@ -155,44 +120,6 @@ class create_sph_COMPLEX16TimeSeries_wrap(object):
 		sph.free_SNRTimeSeries(self.series)
 
 
-class create_sph_COMPLEX16Sequence_wrap(object):
-	def __init__(self, tseries):
-		"""
-		Parameter
-		---------
-		tseries : <Swig Object of type 'COMPLEX8Vector *'>
-		"""
-		data = tseries.data
-		data_ = sph.new_double_complex_array(len(data))
-		for i, x in enumerate(data):
-			sph.double_complex_array_setitem(data_, i, complex(x))
-
-		self.series = sph.new_COMPLEX16Sequencep()
-		sph.create_sph_COMPLEX16Sequence(
-			self.series,
-			len(data),
-			data_
-		)
-
-		sph.delete_double_complex_array(data_)
-
-	def __del__(self):
-		sph.free_SNRSequence(self.series)
-
-
-class convert_TimeSeries2Sequence_wrap(object):
-	def __init__(self, series):
-		"""
-		Parameter
-		---------
-		series : create_sph_COMPLEX16TimeSeries_wrap instances
-		"""
-		self.series = sph.convert_TimeSeries2Sequence(series.series)
-
-	def __del__(self):
-		sph.free_SNRSequence(self.series)
-
-
 #
 # ==============================================================================
 #
@@ -203,20 +130,16 @@ class convert_TimeSeries2Sequence_wrap(object):
 
 
 class RapidLocalization_(object):
-	def __init__(self, psds, precalc_length, deltaT, effective_sample_rate=512, apply_projection=True):
+	def __init__(self, instruments, precalc_length, deltaT):
 		"""
 		Parameter
 		---------
-		psds : dict of e.g. flat_psd instances
-			psds for all detectors
+		instruments : iterable of str
+			detectors used by the network
 		precalc_length : int
 			legth of SNR time series used for localization.
 		deltaT : float
 			bin width of SNR time series used for localization.
-		effective_sample_rate : int
-			effective frquency to calculate spherical index of the
-			precalculated objects
-
 		NOTE
 		----
 		If the precalc_length in reading-process of the precalculated
@@ -225,127 +148,63 @@ class RapidLocalization_(object):
 		"""
 		# preamble
 		self.precalc_length = precalc_length
-		self.instruments = sorted(psds)
+		self.instruments = sorted(instruments)
+		if len(self.instruments) < 2:
+			raise ValueError("the paper cross-correlation statistic requires at least two detectors")
 		self.inst_array = sph.instrument_array_new(0)
 		for ifo in self.instruments:
 			sph.instrument_array_append(self.inst_array, sph.instrument_new_from_name(ifo))
-		psd_array = transpose_psd_array(psds, self.precalc_length)
+		# Equation (25) uses P, not the PSD-weighted projection P-hat.
+		psd_array = unit_psd_array(self.instruments, self.precalc_length)
 
-		# prepare precalculated objects
-		if len(self.instruments) > 1:
-			# multi detector case
-			self.baselines = sph.correlator_network_baselines_new(self.inst_array)
-			self.logprior = sph.sh_series_log_uniformsky_prior(sph.correlator_network_l_max(self.baselines, deltaT))
+		self.baselines = sph.correlator_network_baselines_new(self.inst_array)
+		self.logprior = sph.sh_series_log_uniformsky_prior(
+			sph.correlator_network_l_max(self.baselines, deltaT)
+			+ PAPER_PROJECTION_L_MAX
+		)
 
-			self.fdplansp = sph.correlator_network_plan_fd_new(self.baselines, self.precalc_length, deltaT)
-			self.fdplansn = sph.correlator_network_plan_fd_copy(self.fdplansp)
-			if apply_projection:
-				sph.correlator_network_plan_mult_by_projection(self.fdplansp, +1, 0, psd_array)
-				sph.correlator_network_plan_mult_by_projection(self.fdplansn, -1, 0, psd_array)
+		self.fdplansp = sph.correlator_network_plan_fd_new(self.baselines, self.precalc_length, deltaT)
+		self.fdplansn = sph.correlator_network_plan_fd_copy(self.fdplansp)
+		sph.correlator_network_plan_mult_by_projection(self.fdplansp, +1, 0, psd_array)
+		sph.correlator_network_plan_mult_by_projection(self.fdplansn, -1, 0, psd_array)
 
-			self.fdautoplanp = sph.autocorrelator_network_plan_fd_new(self.inst_array, +1, 0, psd_array, int(sph.pick_ith_correlator_plan_fd(self.fdplansp.plans, 0).delay_product.n), self.logprior.l_max)
-			self.fdautoplann = sph.autocorrelator_network_plan_fd_new(self.inst_array, -1, 0, psd_array, int(sph.pick_ith_correlator_plan_fd(self.fdplansp.plans, 0).delay_product.n), self.logprior.l_max)
+		delete_transposed_psd_array(psd_array, self.precalc_length)
 
-		else:
-			# single detector case
-			self.logprior = sph.sh_series_log_uniformsky_prior(sph.correlator_baseline_power_l_max_naive(self.precalc_length * deltaT, deltaT))
-
-		# free
-		for i in range(self.precalc_length):
-			sph.delete_double_array(sph.doublep_array_getitem(psd_array, i))
-		sph.delete_doublep_array(psd_array)
-
-		# reduce the upper cutoff of spherical index l.
-		self.reduce_l_max(1. / effective_sample_rate)
-
-
-	def sphcoeff(self, snr, aut, power=0.6, overall=2.7, auto_term_scale=0.0, include_whitening=False, regulator_scale=-1.0, conjugate_delay_product=False, swap_frequency_product=False, time_prior_center=0.0, time_prior_half_width=-1.0, use_autocorrelation_template=True, runtime_projection_gmst=None, runtime_projection_frame_gmst=None, runtime_frame_gmst_only=False, runtime_psds=None):
+	def sphcoeff(self, snr):
 		"""
 		Parameter
 		---------
 		snr : dict of <Swig Object of type 'COMPLEX16TimeSeries *'>
 			stuff of observed SNR time series for all detectors
-		aut : dict of <Swig Object of type 'COMPLEX16TimeSeries *'>
-			stuff of template auto-correlations on time domain for
-			all detectors
 		Returns
 		-------
 		output : tuple of coeff_series instances
 			object to store a localization result for \beta = +/-1
 		"""
 		sph_snr = {ifo: create_sph_COMPLEX16TimeSeries_wrap(snr[ifo]) for ifo in snr}
-		sph_aut = {ifo: create_sph_COMPLEX16Sequence_wrap(aut[ifo]) for ifo in aut}
 		seriesp = sph.new_COMPLEX16TimeSeries_array(len(snr))
-		nseriesp = sph.new_COMPLEX16Sequence_array(len(aut))
 		for i, ifo in enumerate(self.instruments):
 			sph.COMPLEX16TimeSeries_array_setitem(seriesp, i, sph_snr[ifo].series)
-			sph.COMPLEX16Sequence_array_setitem(nseriesp, i, sph_aut[ifo].series)
-		sph.preprocess_SNRTimeSeries(seriesp, nseriesp, len(self.instruments))
+		sph.preprocess_SNRTimeSeries(seriesp, len(self.instruments))
 
 		assert self.instruments == sorted(snr.keys()), "instruments are inconsistent"
-		if len(snr) > 1:
-			assert self.precalc_length == sph.pick_length_from_COMPLEX16TimeSeries(sph.COMPLEX16TimeSeries_array_getitem(seriesp, 0)), "SNR time series length is inconsistent"
+		assert self.precalc_length == sph.pick_length_from_COMPLEX16TimeSeries(sph.COMPLEX16TimeSeries_array_getitem(seriesp, 0)), "SNR time series length is inconsistent"
 
 		skyp = coeff_series(len(self.instruments))
 		skyn = coeff_series(len(self.instruments))
-		if sph.instrument_array_len(self.inst_array) > 1:
-			fdplansp = self.fdplansp
-			fdplansn = self.fdplansn
-			psd_array = None
-			if runtime_projection_gmst is not None:
-				fdplansp = sph.correlator_network_plan_fd_copy(self.fdplansp)
-				fdplansn = sph.correlator_network_plan_fd_copy(self.fdplansn)
-				if runtime_projection_frame_gmst is None:
-					runtime_projection_frame_gmst = runtime_projection_gmst
-				if runtime_frame_gmst_only:
-					sph.correlator_network_plan_fd_set_frame_gmst(fdplansp, runtime_projection_frame_gmst)
-					sph.correlator_network_plan_fd_set_frame_gmst(fdplansn, runtime_projection_frame_gmst)
-				else:
-					if runtime_psds is None:
-						psd_array = unit_psd_array(self.instruments, self.precalc_length)
-					else:
-						psd_array = transpose_psd_array(runtime_psds, self.precalc_length)
-					sph.correlator_network_plan_mult_by_projection_gmst_frame(fdplansp, +1, 0, runtime_projection_gmst, runtime_projection_frame_gmst, psd_array)
-					sph.correlator_network_plan_mult_by_projection_gmst_frame(fdplansn, -1, 0, runtime_projection_gmst, runtime_projection_frame_gmst, psd_array)
-			if conjugate_delay_product:
-				sph.correlator_network_plan_conj_delay_product(fdplansp)
-				sph.correlator_network_plan_conj_delay_product(fdplansn)
-			sph.correlator_network_plan_fd_set_swap_frequency_product(fdplansp, int(swap_frequency_product))
-			sph.correlator_network_plan_fd_set_swap_frequency_product(fdplansn, int(swap_frequency_product))
-			status = sph.generate_alm_skys_options(
-				skyp.coeff,
-				skyn.coeff,
-				fdplansp,
-				fdplansn,
-				self.fdautoplanp,
-				self.fdautoplann,
-				seriesp,
-				nseriesp,
-				self.logprior,
-				auto_term_scale,
-				int(include_whitening),
-				regulator_scale,
-				time_prior_center,
-				time_prior_half_width,
-				int(use_autocorrelation_template)
-			)
-			if runtime_projection_gmst is not None:
-				if psd_array is not None:
-					delete_transposed_psd_array(psd_array, self.precalc_length)
-				sph.correlator_network_plan_fd_free(fdplansp)
-				sph.correlator_network_plan_fd_free(fdplansn)
-			if status:
-				raise RuntimeError("generate_alm_skys_options failed")
+		status = sph.generate_alm_skys(
+			skyp.coeff,
+			skyn.coeff,
+			self.fdplansp,
+			self.fdplansn,
+			seriesp,
+			self.logprior,
+		)
+		if status:
+			raise RuntimeError("generate_alm_skys failed")
 
-			sph.sh_seriespp_assign(skyp.coeff, sph.sh_series_scale_power_l(skyp.get(), power, overall))
-			sph.sh_seriespp_assign(skyn.coeff, sph.sh_series_scale_power_l(skyn.get(), power, overall))
-		else:
-			sph.sh_seriesp_assign(skyp.coeff, self.logprior)
-			sph.sh_seriesp_assign(skyn.coeff, self.logprior)
-
-		del sph_snr, sph_aut
+		del sph_snr
 		sph.delete_COMPLEX16TimeSeries_array(seriesp)
-		sph.delete_COMPLEX16Sequence_array(nseriesp)
 
 		return skyp, skyn
 
@@ -359,14 +218,8 @@ class RapidLocalization_(object):
 		sph.make_precalc_directories(precalc_path, sph.instrument_array_len(self.inst_array))
 		np.save(os.path.join(precalc_path, "instruments.npy"), self.instruments)
 		sph.write_precalc_time_series_length(self.precalc_length, precalc_path)
-		if sph.instrument_array_len(self.inst_array) > 1:
-			# (n > 1) detector case
-			sph.write_precalc_logprior(self.logprior, precalc_path)
-			sph.write_precalc_correlator_network_plan_fd(self.fdplansp, self.fdplansn, precalc_path)
-			sph.write_precalc_autocorrelator_network_plan_fd(self.fdautoplanp, self.fdautoplann, precalc_path)
-		else:
-			# 1 detector case
-			sph.write_precalc_logprior(self.logprior, precalc_path)
+		sph.write_precalc_logprior(self.logprior, precalc_path)
+		sph.write_precalc_correlator_network_plan_fd(self.fdplansp, self.fdplansn, precalc_path)
 
 	@classmethod
 	def read(cls, precalc_path):
@@ -385,120 +238,68 @@ class RapidLocalization_(object):
 			sph.instrument_array_append(self.inst_array, sph.instrument_new_from_name(ifo))
 
 		self.logprior = sph.read_precalc_logprior(precalc_path)
-		if sph.instrument_array_len(self.inst_array) > 1:
-			# (n > 1) detector case
-			length = sph.new_uintp()
-			sph.read_precalc_time_series_length(length, precalc_path)
-			self.precalc_length = sph.uintp_value(length)
-			sph.delete_uintp(length)
+		if len(self.instruments) < 2:
+			raise ValueError("paper precalculations require at least two detectors")
+		length = sph.new_uintp()
+		sph.read_precalc_time_series_length(length, precalc_path)
+		self.precalc_length = sph.uintp_value(length)
+		sph.delete_uintp(length)
 
-			self.baselines = sph.read_precalc_correlator_network_baselines(self.inst_array, precalc_path)
-			self.fdplansp = sph.new_correlator_network_plan_fdp()
-			self.fdplansn = sph.new_correlator_network_plan_fdp()
-			sph.read_precalc_correlator_network_plan_fd(self.fdplansp, self.fdplansn, self.baselines, self.precalc_length, precalc_path)
-
-			self.fdautoplanp = sph.new_autocorrelator_network_plan_fdp()
-			self.fdautoplann = sph.new_autocorrelator_network_plan_fdp()
-			sph.read_precalc_autocorrelator_network_plan_fd(self.fdautoplanp, self.fdautoplann, self.inst_array, self.precalc_length, precalc_path)
+		self.baselines = sph.read_precalc_correlator_network_baselines(self.inst_array, precalc_path)
+		self.fdplansp = sph.new_correlator_network_plan_fdp()
+		self.fdplansn = sph.new_correlator_network_plan_fdp()
+		sph.read_precalc_correlator_network_plan_fd(self.fdplansp, self.fdplansn, self.baselines, self.precalc_length, precalc_path)
 
 		return self
 
-	def reduce_l_max(self, deltaT):
-		"""
-		Parameter
-		---------
-		deltaT : double
-			effective down-sampled time bin width.  The maximum of
-			l is determined from the effective sample frequency.
-		"""
-		if len(self.instruments) > 1:
-			l_max = sph.correlator_network_l_max(self.baselines, deltaT)
-			self.logprior = sph.sh_series_resize(self.logprior, l_max)
-			self.fdplansp = sph.correlator_network_plan_fd_set_l(self.fdplansp, l_max)
-			self.fdplansn = sph.correlator_network_plan_fd_set_l(self.fdplansn, l_max)
-			self.fdautoplanp = sph.autocorrelator_network_plan_fd_set_l(self.fdautoplanp, l_max)
-			self.fdautoplann = sph.autocorrelator_network_plan_fd_set_l(self.fdautoplann, l_max)
-		else:
-			self.logprior = sph.sh_series_resize(self.logprior, 4)
-
 	def __del__(self):
 		sph.sh_series_free(self.logprior)
-		if sph.instrument_array_len(self.inst_array) > 1:
-			sph.correlator_network_plan_fd_free(self.fdplansp)
-			sph.correlator_network_plan_fd_free(self.fdplansn)
-			sph.autocorrelator_network_plan_fd_free(self.fdautoplanp)
-			sph.autocorrelator_network_plan_fd_free(self.fdautoplann)
-			sph.correlator_network_baselines_free(self.baselines)
+		sph.correlator_network_plan_fd_free(self.fdplansp)
+		sph.correlator_network_plan_fd_free(self.fdplansn)
+		sph.correlator_network_baselines_free(self.baselines)
 		sph.instrument_array_free(self.inst_array)
 
 
 class RapidLocalization(object):
-	def __init__(self, psds, precalc_length, deltaT, effective_sample_rate=512, apply_projection=True):
+	def __init__(self, instruments, precalc_length, deltaT):
 		"""
 		Parameter
 		---------
-		psds : dict of e.g. flat_psd instances
-			psds for all detectors
+		instruments : iterable of str
+			detectors used by the network
 		precalc_length : int
 			legth of SNR time series used for localization.
 		deltaT : float
 			bin width of SNR time series used for localization.
-		effective_sample_rate : int
-			effective frquency to calculate spherical index of the
-			precalculated objects
-
 		NOTE
 		----
 		If the precalc_length in reading-process of the precalculated
 		objects is NOT equal to that in writing-process, then the
 		precalculated objects have to be generated again.
 		"""
-		self.instruments = sorted(psds)
+		self.instruments = sorted(instruments)
 		self.precalcs = {}
-		for n in range(1, len(self.instruments) + 1):
+		for n in range(2, len(self.instruments) + 1):
 			for c in combinations(self.instruments, n):
 				print("initialize for", "".join(c), file=sys.stderr)
-				psds_ = {ifo : psds[ifo] for ifo in c}
 				self.precalcs["".join(c)] = RapidLocalization_(
-						psds_,
+						c,
 						precalc_length,
-						deltaT,
-						effective_sample_rate,
-						apply_projection=apply_projection
+						deltaT
 					)
 
-	def sphcoeff(self, snr, aut, power=0.6, overall=2.7, auto_term_scale=0.0, include_whitening=False, regulator_scale=-1.0, conjugate_delay_product=False, swap_frequency_product=False, time_prior_center=0.0, time_prior_half_width=-1.0, use_autocorrelation_template=True, runtime_projection_gmst=None, runtime_projection_frame_gmst=None, runtime_frame_gmst_only=False, runtime_psds=None):
+	def sphcoeff(self, snr):
 		"""
 		Parameter
 		---------
 		snr : dict of <Swig Object of type 'COMPLEX16TimeSeries *'>
 			stuff of observed SNR time series for all detectors
-		aut : dict of <Swig Object of type 'COMPLEX16TimeSeries *'>
-			stuff of template auto-correlations on time domain for
-			all detectors
 		Returns
 		-------
 		output : tuple of coeff_series instances
 			object to store a localization result for \\beta = +/-1
 		"""
-		return self.precalcs["".join(sorted(snr))].sphcoeff(
-			snr,
-			aut,
-			power=power,
-			overall=overall,
-			auto_term_scale=auto_term_scale,
-			include_whitening=include_whitening,
-			regulator_scale=regulator_scale,
-			conjugate_delay_product=conjugate_delay_product,
-				swap_frequency_product=swap_frequency_product,
-				time_prior_center=time_prior_center,
-				time_prior_half_width=time_prior_half_width,
-					use_autocorrelation_template=use_autocorrelation_template,
-					runtime_projection_gmst=runtime_projection_gmst,
-					runtime_projection_frame_gmst=runtime_projection_frame_gmst,
-					runtime_frame_gmst_only=runtime_frame_gmst_only,
-					runtime_psds=runtime_psds
-				)
+		return self.precalcs["".join(sorted(snr))].sphcoeff(snr)
 
 	def write(self, precalc_path):
 		"""
@@ -508,7 +309,7 @@ class RapidLocalization(object):
 			path (name) of used precalculated objects.
 		"""
 		os.mkdir(precalc_path)
-		for n in range(1, len(self.instruments) + 1):
+		for n in range(2, len(self.instruments) + 1):
 			for c in combinations(self.instruments, n):
 				name = "".join(c)
 				print("write for", name, file=sys.stderr)
@@ -539,19 +340,6 @@ class RapidLocalization(object):
 				raise FileNotFoundError(f"missing precomputed localization directory: {path}")
 			self.precalcs[prei] = RapidLocalization_.read(path)
 		return self
-
-	def reduce_l_max(self, deltaT):
-		"""
-		Parameter
-		---------
-		deltaT : double
-			effective down-sampled time bin width.  The maximum of
-			l is determined from the effective sample frequency.
-		"""
-		for name in self.precalcs:
-			print("reduce l_max of", name, file=sys.stderr)
-			self.precalcs[name].reduce_l_max(deltaT)
-
 
 #
 # ==============================================================================
@@ -691,84 +479,3 @@ class rapidskyloc_io(object):
 			else:
 				raise ValueError("fmt must be one of \"map\", \"bayestar\"")
 			return open(filename, mode = "rb").read()
-
-
-#
-# ==============================================================================
-#
-#                                    Main
-#
-# ==============================================================================
-#
-
-
-if __name__ == "__main__":
-	#
-	# prepare data
-	#
-
-	print("preamble")
-	coinc_file = "coinc.xml"
-	precalc_path = "precalcs"
-	print("assigned precalculated object is", precalc_path)
-
-	snr = {}
-	aut = {}
-	ligolw.set_verbose(True)
-	xmldoc = ligolw.utils.load_filename(coinc_file)
-	sngl_inspiral_index = dict((row.event_id, row) for row in ligolw.lsctables.SnglInspiralTable.get_table(xmldoc))
-	for elem in ligolw.LIGO_LW.get_ligo_lw(xmldoc, "COMPLEX8TimeSeries", unique = False):
-		sngl_inspiral = sngl_inspiral_index[int(ligolw.Param.get_param(elem, "event_id").value)]
-		snr[sngl_inspiral.ifo] = lalseries.parse_COMPLEX8TimeSeries(elem)
-		# Currently nseriesp is dummy information, so that seriesp is set
-		aut[sngl_inspiral.ifo] = snr[sngl_inspiral.ifo].data
-	instruments = sorted(snr.keys())
-
-	# Currently psd is dummy information, so that it's set one
-	precalc_length = sph.precalculated_TimeSeries_length(
-		snr[instruments[0]].data.length,
-		snr[instruments[0]].deltaT
-	)
-	psds = {}
-	for ifo in instruments:
-		psds[ifo] = flat_psd(precalc_length)
-
-
-	#
-	# Localize
-	#
-
-
-	print("prepare precalculated objects")
-	if os.path.exists(precalc_path):
-		print("read objects")
-		rapidloc = RapidLocalization.read(precalc_path)
-	else:
-		print("make objects")
-		rapidloc = RapidLocalization(
-			psds,
-			precalc_length,
-			snr[instruments[0]].deltaT
-		)
-		print("write objects")
-		rapidloc.write(precalc_path)
-
-	# sph coeff series for \beta = +1 & -1
-	print("calc")
-	skyp, skyn = rapidloc.sphcoeff(snr, aut)
-
-	# save coeff series
-	print("save")
-	open("map.fits", "wb").write(rapidskyloc_io(skyp, skyn).to_fits_buffer(fmt = "map"))
-
-
-	#
-	# free
-	#
-
-
-	print("free")
-	del psds
-	del rapidloc
-	del skyp
-	del skyn

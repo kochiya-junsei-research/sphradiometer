@@ -4,16 +4,13 @@
 import argparse
 import configparser
 import csv
-import glob
 import importlib.util
+import itertools
 import os
 import re
 import shutil
 import sqlite3
 
-from lal.utils import CacheEntry
-import ligolw.utils
-from ligolw import lsctables
 from gstlal.htcondor_helper import baseDAG, base_htcondor_layer
 from sph_skymap_common import condor_options_from_config, without_inherited_container
 
@@ -53,21 +50,78 @@ def read_manifest(path):
 
 
 def executable(name):
-	return shutil.which(name) or os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+	# Keep all workflow stages on the same installed/runtime-overlay version as
+	# this generator.  A system /usr/bin copy may be older than a selected
+	# overlay and must not take precedence merely because it appears in PATH.
+	sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+	return sibling if os.path.exists(sibling) else (shutil.which(name) or sibling)
 
 
 def split_combo(combo):
 	return [combo[i:i + 2] for i in range(0, len(combo), 2)]
 
 
+def parse_instruments(value):
+	return sorted([ifo.strip() for ifo in value.replace(",", " ").split() if ifo.strip()])
+
+
+def parse_ifo_assignments(value):
+	assignments = {}
+	for item in split_channels(value):
+		if "=" in item:
+			ifo, path = item.split("=", 1)
+		else:
+			ifo, path = item.split(":", 1)
+		assignments[ifo.strip()] = path.strip()
+	return assignments
+
+
+def select_channels(channels, instruments):
+	assignments = parse_ifo_assignments(",".join(channels))
+	missing = sorted(set(instruments) - set(assignments))
+	if missing:
+		raise ValueError(f"no channel configured for {', '.join(missing)}")
+	return [f"{ifo}={assignments[ifo]}" for ifo in instruments]
+
+
+def expand_svd_banks(value, instruments):
+	"""Find the same selected SVD subbank for every paper detector."""
+	assignments = parse_ifo_assignments(value)
+	if not assignments:
+		raise ValueError("no SVD banks were configured")
+	prototype = next(iter(assignments.values()))
+	prototype_ifo = next(iter(assignments))
+	for ifo in instruments:
+		if ifo in assignments:
+			continue
+		basename = os.path.basename(prototype)
+		if not basename.startswith(f"{prototype_ifo}-"):
+			raise ValueError(f"cannot infer the {ifo} SVD bank from {prototype}")
+		candidate = os.path.join(
+			os.path.dirname(prototype), f"{ifo}-{basename.split('-', 1)[1]}"
+		)
+		if not os.path.exists(candidate):
+			raise FileNotFoundError(f"paper detector {ifo} SVD bank does not exist: {candidate}")
+		assignments[ifo] = candidate
+	return ",".join(f"{ifo}:{assignments[ifo]}" for ifo in instruments)
+
+
+def detector_combinations(instruments, spec):
+	spec = str(spec or "all").strip()
+	if spec in ("all", "multi"):
+		return [
+			"".join(combo)
+			for n in range(2, len(instruments) + 1)
+			for combo in itertools.combinations(instruments, n)
+		]
+	combinations = [item.strip() for item in spec.replace(" ", ",").split(",") if item.strip()]
+	if any(len(combo) < 4 for combo in combinations):
+		raise ValueError("paper precomputation requires at least two detectors per combination")
+	return combinations
+
+
 def combo_from_ifos(ifos):
-	return "".join(sorted(ifo.strip() for ifo in ifos if ifo.strip()))
-
-
-def canonical_combo(combo):
-	if "," in combo:
-		return combo_from_ifos(combo.split(","))
-	return combo_from_ifos(split_combo(combo))
+	return "".join(sorted(ifos))
 
 
 def discover_channels(run_dir):
@@ -93,182 +147,12 @@ def discover_channels(run_dir):
 	raise FileNotFoundError(f"could not discover detector channel names in {run_dir}")
 
 
-def parse_channel_map(channel_string):
-	channels = {}
-	for item in split_channels(channel_string):
-		ifo, channel = item.split("=", 1)
-		channels[ifo] = channel
-	return channels
-
-
-def channels_for_combo(channel_map, combo):
-	return [f"{ifo}={channel_map[ifo]}" for ifo in split_combo(canonical_combo(combo))]
-
-
-def skymap_backend(cp):
-	backend = cp.get("skymap", "backend", fallback="coherent_likelihood").strip().lower()
-	aliases = {
-		"harmonic": "harmonic",
-		"spherical_harmonic": "harmonic",
-		"sph": "harmonic",
-		"direct": "direct_time_prior",
-		"direct_time": "direct_time_prior",
-		"direct_time_prior": "direct_time_prior",
-		"coherent_likelihood": "coherent_likelihood",
-		"coherent": "coherent_likelihood",
-		"coherent_cbc": "coherent_likelihood",
-	}
-	if backend not in aliases:
-		raise ValueError("[skymap] backend must be 'harmonic', 'direct_time_prior', or 'coherent_likelihood'")
-	return aliases[backend]
-
-
-def row_skymap_backend(cp, backend, instruments):
-	if backend == "harmonic" and len(split_combo(instruments)) < 3:
-		fallback = cp.get("skymap", "low_ifo_backend", fallback="coherent_likelihood").strip().lower()
-		if fallback in ("", "harmonic", "none", "off", "false"):
-			return backend
-		fallback_cp = configparser.ConfigParser()
-		fallback_cp.add_section("skymap")
-		fallback_cp.set("skymap", "backend", fallback)
-		return skymap_backend(fallback_cp)
-	return backend
-
-
-def resolve_time_prior_center(cp, row):
-	setting = cp.get("skymap", "time_prior_center", fallback="auto").strip()
-	if setting.lower() in ("", "auto"):
-		return row["center_time"]
-	if setting.lower() in ("simulation_time", "truth"):
-		return row.get("simulation_time") or row["center_time"]
-	if setting.lower() == "center_time":
-		return row["center_time"]
-	return setting
-
-
-def resolve_time_prior_half_width(cp, row):
-	setting = cp.get("skymap", "time_prior_half_width", fallback="0.008").strip()
-	if setting.lower() in ("snr_window", "full_snr_window"):
-		if row.get("snr_start") and row.get("snr_end"):
-			center = float(resolve_time_prior_center(cp, row))
-			return str(max(abs(center - float(row["snr_start"])), abs(float(row["snr_end"]) - center)))
-		return "0.008"
-	if setting.lower() in ("", "auto"):
-		return "0.008"
-	return setting
-
-
 def discover_first_existing(run_dir, names):
 	for name in names:
 		path = os.path.join(run_dir, name)
 		if os.path.exists(path):
 			return path
 	return ""
-
-
-def configured_gstlal_database(cp):
-	if not cp.has_section("gstlal"):
-		return ""
-	for option in ("injection_database", "noise_database", "candidate_database", "database"):
-		if cp.has_option("gstlal", option) and cp.get("gstlal", option).strip():
-			return abs_if_set(cp.get("gstlal", option))
-	return ""
-
-
-def prepare_bayestar_sqlite(input_sqlite, output_sqlite, f_final):
-	if not input_sqlite:
-		raise ValueError("[bayestar] enabled requires [bayestar] database or a [gstlal] database")
-	os.makedirs(os.path.dirname(os.path.abspath(output_sqlite)), exist_ok=True)
-	if os.path.abspath(input_sqlite) != os.path.abspath(output_sqlite):
-		shutil.copy2(input_sqlite, output_sqlite)
-	with sqlite3.connect(output_sqlite) as conn:
-		columns = {row[1] for row in conn.execute("PRAGMA table_info(sngl_inspiral)")}
-		if "f_final" not in columns:
-			conn.execute("ALTER TABLE sngl_inspiral ADD COLUMN f_final REAL")
-		conn.execute("UPDATE sngl_inspiral SET f_final = ? WHERE f_final IS NULL OR f_final <= 0", (float(f_final),))
-		conn.commit()
-	return output_sqlite
-
-
-def discover_template_match_files(run_dir):
-	files = sorted(glob.glob(os.path.join(run_dir, "gstlal_inspiral_injection_template_match", "*INJECTION_TEMPLATE_MATCH.xml.gz")))
-	if not files:
-		raise FileNotFoundError("no injection-template-match XMLs found under gstlal_inspiral_injection_template_match")
-	return files
-
-
-def discover_svd_bank_strings_by_combo(run_dir):
-	cache_patterns = [os.path.join(run_dir, "gstlal_inspiral_inj", "cache", "*_SVD_*.cache")]
-	if not glob.glob(cache_patterns[0]):
-		cache_patterns.append(os.path.join(run_dir, "gstlal_inspiral", "cache", "*_SVD-*.cache"))
-	svd_banks = {}
-	for pattern in cache_patterns:
-		for cache in sorted(glob.glob(pattern)):
-			combo = canonical_combo(os.path.basename(cache).split("-")[0])
-			for svd_bank in diagnostics.svd_bank_strings_from_cache(cache):
-				svd_banks.setdefault(combo, [])
-				if svd_bank not in svd_banks[combo]:
-					svd_banks[combo].append(svd_bank)
-	if not svd_banks:
-		raise FileNotFoundError("no SVD cache files found in the GstLAL run")
-	return svd_banks
-
-
-def discover_reference_psds_by_combo(run_dir):
-	psds = {}
-	for path in glob.glob(os.path.join(run_dir, "gstlal_reference_psd", "*", "*-REFERENCE_PSD-*.xml.gz")):
-		combo = canonical_combo(os.path.basename(path).split("-")[0])
-		try:
-			entry = CacheEntry.from_T050017(path)
-			psds.setdefault(combo, []).append((float(entry.segment[0]), float(entry.segment[1]), path))
-		except Exception:
-			match = re.search(r"REFERENCE_PSD-(\d+)-(\d+)\.xml", os.path.basename(path))
-			if match:
-				start = float(match.group(1))
-				end = start + float(match.group(2))
-				psds.setdefault(combo, []).append((start, end, path))
-	if not psds:
-		raise FileNotFoundError("no reference PSD XMLs found under gstlal_reference_psd")
-	return {combo: sorted(values) for combo, values in psds.items()}
-
-
-def load_segments_by_ifo(segments_xml):
-	doc = ligolw.utils.load_filename(segments_xml)
-	try:
-		defs = {row.segment_def_id: row.ifos for row in lsctables.SegmentDefTable.get_table(doc)}
-		segs = {}
-		for row in lsctables.SegmentTable.get_table(doc):
-			ifo = defs[row.segment_def_id]
-			segs.setdefault(ifo, []).append((float(row.start_time), float(row.end_time)))
-		return segs
-	finally:
-		doc.unlink()
-
-
-def ifos_in_segments(segments_by_ifo, time):
-	time = float(time)
-	return [
-		ifo for ifo in sorted(segments_by_ifo)
-		if any(start <= time < end for start, end in segments_by_ifo[ifo])
-	]
-
-
-def ifos_covering_interval(segments_by_ifo, start_time, end_time):
-	start_time = float(start_time)
-	end_time = float(end_time)
-	return [
-		ifo for ifo in sorted(segments_by_ifo)
-		if any(start <= start_time and end_time <= end for start, end in segments_by_ifo[ifo])
-	]
-
-
-def choose_reference_psd(psds, center_time):
-	center_time = float(center_time)
-	for start, end, path in psds:
-		if start <= center_time < end:
-			return path
-	return min(psds, key=lambda item: abs((item[0] + item[1]) / 2.0 - center_time))[2]
-
 
 def gstlal_database_mode(cp):
 	mode = cp.get("gstlal", "database_type", fallback="").strip().lower()
@@ -296,6 +180,45 @@ def gstlal_database_path(cp, mode):
 	raise ValueError(f"[gstlal] is missing a SQLite database option for {mode} mode")
 
 
+def trigger_observables_from_sqlite(database, coinc_event_ids):
+	coinc_event_ids = [int(value) for value in coinc_event_ids]
+	if not coinc_event_ids:
+		return {}
+	placeholders = ",".join("?" for _ in coinc_event_ids)
+	query = f"""
+SELECT
+	cem.coinc_event_id,
+	si.ifo,
+	si.snr,
+	si.end_time + si.end_time_ns * 1e-9 AS end_time,
+	si.coa_phase
+FROM coinc_event_map cem
+JOIN sngl_inspiral si ON
+	cem.table_name = 'sngl_inspiral'
+	AND cem.event_id = si.event_id
+WHERE cem.coinc_event_id IN ({placeholders})
+ORDER BY cem.coinc_event_id, si.ifo
+"""
+	result = {}
+	with sqlite3.connect(database) as conn:
+		for coinc_id, ifo, snr, end_time, phase in conn.execute(
+			query, coinc_event_ids
+		):
+			values = result.setdefault(str(coinc_id), {
+				"trigger_snr": {},
+				"trigger_time": {},
+				"trigger_phase": {},
+			})
+			values["trigger_snr"][ifo] = snr
+			values["trigger_time"][ifo] = end_time
+			values["trigger_phase"][ifo] = phase
+	return result
+
+
+def format_ifo_values(values):
+	return ",".join(f"{ifo}={values[ifo]:.17g}" for ifo in sorted(values))
+
+
 def build_auto_manifest(cp, dag_dir):
 	if diagnostics is None:
 		raise ImportError("gstlal.diagnostics is required for [gstlal] auto-discovery mode")
@@ -303,6 +226,7 @@ def build_auto_manifest(cp, dag_dir):
 	run_dir = abs_if_set(cp.get("gstlal", "run_dir"))
 	mode = gstlal_database_mode(cp)
 	database = gstlal_database_path(cp, mode)
+	bank_map_path = ""
 	output_root = os.path.join(dag_dir, "outputs")
 	os.makedirs(output_root, exist_ok=True)
 	log(f"auto mode enabled ({mode})")
@@ -317,8 +241,8 @@ def build_auto_manifest(cp, dag_dir):
 	manifest_cp.set("manifest", "order_by", cp.get("manifest", "order_by", fallback="far"))
 	manifest_cp.set("manifest", "order", cp.get("manifest", "order", fallback="asc"))
 	manifest_cp.set("manifest", "limit", cp.get("manifest", "limit", fallback=""))
-	manifest_cp.set("manifest", "allow_missing_bank_rows", cp.get("manifest", "allow_missing_bank_rows", fallback="false"))
-	for key in ("far_lt", "far_lte", "far_gt", "far_gte", "snr_lt", "snr_lte", "snr_gt", "snr_gte", "likelihood_lt", "likelihood_lte", "likelihood_gt", "likelihood_gte", "where", "instruments", "exclude_time_windows", "exclude_injection_associations", "zero_lag_only", "max_time_offset"):
+	manifest_cp.set("manifest", "allow_missing_bank_rows", "false")
+	for key in ("far_lt", "far_lte", "far_gt", "far_gte", "snr_lt", "snr_lte", "snr_gt", "snr_gte", "likelihood_lt", "likelihood_lte", "likelihood_gt", "likelihood_gte", "where", "instruments", "exclude_time_windows", "exclude_injection_associations", "zero_lag_only"):
 		if cp.has_option("manifest", key):
 			manifest_cp.set("manifest", key, cp.get("manifest", key))
 	for key, fallback in (("gps_pad", "70"), ("snr_pad", "1"), ("pre_trigger", "0.12"), ("row_counts", "1")):
@@ -327,7 +251,6 @@ def build_auto_manifest(cp, dag_dir):
 		manifest_cp.set("manifest", "ht_gate_threshold", cp.get("calc_snr", "ht_gate_threshold", fallback=""))
 	segments_xml = discover_first_existing(run_dir, ["segments.xml.gz", "segments.xml"])
 	channel_string = discover_channels(run_dir)
-	channel_map = parse_channel_map(channel_string)
 	manifest_cp.set("manifest", "run_dir", run_dir)
 	manifest_cp.set("manifest", "channel_name", channel_string)
 
@@ -356,34 +279,34 @@ def build_auto_manifest(cp, dag_dir):
 		)
 		rows = diagnostics.query_recovered_injections_from_sqlite(manifest_cp)
 		log(f"selected {len(rows)} recovered injection rows from SQLite")
-		min_ifo = int(cp.get("manifest", "min_ifo", fallback="1"))
+		min_ifo = int(cp.get("manifest", "min_ifo", fallback="2"))
 		rows = [
 			row for row in rows
-			if len(row["instruments"].split(",")) >= min_ifo
+			if len(split_combo(combo_from_ifos(
+				item.strip() for item in str(row["instruments"]).split(",")
+			))) >= min_ifo
 		]
-		combo_counts = {}
-		for row in rows:
-			combo = combo_from_ifos(row["instruments"].split(","))
-			combo_counts[combo] = combo_counts.get(combo, 0) + 1
-		log("selected rows by detector combo: " + ", ".join(f"{combo}={count}" for combo, count in sorted(combo_counts.items())))
-		bank_map_path = ""
-		log("resolving recovered injection triggers to SVD bank rows and reference PSDs")
+		log(f"resolving {len(rows)} recovered-trigger templates to exact SVD bank rows")
 		manifest_rows = diagnostics.make_injection_manifest_rows(manifest_cp, rows)
-		log(f"resolved {len(manifest_rows)} recovered injection manifest rows")
-		log("discovering reference PSD files")
-		psds_by_combo = discover_reference_psds_by_combo(run_dir)
-		log("found reference PSD files by combo: " + ", ".join(f"{combo}={len(values)}" for combo, values in sorted(psds_by_combo.items())))
-		log("assigning reference PSD to each manifest row")
-		for row in manifest_rows:
-			combo = canonical_combo(row["instruments"])
-			row["instruments"] = combo
-			if combo not in psds_by_combo:
-				raise FileNotFoundError(f"no reference PSD files found for detector combo {combo}")
-			row["reference_psd"] = choose_reference_psd(psds_by_combo[combo], row["center_time"])
+		log(f"resolved {len(manifest_rows)} recovered-trigger manifest rows")
 
+	observables = trigger_observables_from_sqlite(
+		database, [row["coinc_event_id"] for row in manifest_rows]
+	)
+	for row in manifest_rows:
+		values = observables[str(row["coinc_event_id"])]
+		for key in ("trigger_snr", "trigger_time", "trigger_phase"):
+			row[key] = format_ifo_values(values[key])
 	manifest_path = os.path.join(output_root, "autogenerated_manifest.csv")
 	with open(manifest_path, "w", newline="") as f:
-		writer = csv.DictWriter(f, fieldnames=diagnostics.INJECTION_MANIFEST_COLUMNS)
+		writer = csv.DictWriter(
+			f,
+			fieldnames=diagnostics.INJECTION_MANIFEST_COLUMNS + [
+				"trigger_snr",
+				"trigger_time",
+				"trigger_phase",
+			],
+		)
 		writer.writeheader()
 		writer.writerows(manifest_rows)
 	log(f"wrote autogenerated manifest: {manifest_path}")
@@ -420,9 +343,10 @@ def main():
 	output_root = os.path.join(dag_dir, "outputs")
 	calc_snr_root = os.path.join(output_root, "calc_snr")
 	skymap_root = os.path.join(output_root, "skymap")
-	bayestar_root = os.path.join(output_root, "bayestar")
 	skymap_branch_root = os.path.join(output_root, "skymap_branch")
 	coeff_root = os.path.join(output_root, "coeff")
+	validation_root = os.path.join(output_root, "validation")
+	summary_root = os.path.join(output_root, "summary")
 	log(f"reading config: {os.path.abspath(args.config)}")
 	log(f"DAG directory: {dag_dir}")
 
@@ -431,9 +355,10 @@ def main():
 	os.makedirs(output_root, exist_ok=True)
 	os.makedirs(calc_snr_root, exist_ok=True)
 	os.makedirs(skymap_root, exist_ok=True)
-	os.makedirs(bayestar_root, exist_ok=True)
 	os.makedirs(skymap_branch_root, exist_ok=True)
 	os.makedirs(coeff_root, exist_ok=True)
+	os.makedirs(validation_root, exist_ok=True)
+	os.makedirs(summary_root, exist_ok=True)
 
 	if cp.has_section("gstlal") and cp.has_option("gstlal", "run_dir") and any(cp.has_option("gstlal", option) for option in ("injection_database", "noise_database", "candidate_database", "database")):
 		manifest, discovered = build_auto_manifest(cp, dag_dir)
@@ -449,6 +374,10 @@ def main():
 			f"Parsed sections: {sections}. Config path: {os.path.abspath(args.config)}"
 		)
 	log(f"manifest rows to schedule: {len(manifest)}")
+	summary_enabled = all(
+		row.get("ra_deg", "").strip() and row.get("dec_deg", "").strip()
+		for row in manifest
+	)
 	condor_opts = condor_options_from_config(
 		cp,
 		dag_dir,
@@ -456,9 +385,55 @@ def main():
 		default_request_memory="4GB",
 		default_request_disk="4GB",
 	)
+	precompute_enabled = cp.has_section("precompute") and cp.getboolean("precompute", "enabled", fallback=True)
+	precompute_layer = None
+	precompute_combinations = []
+	precompute_opts_list = []
+	precompute_io_list = []
+	if precompute_enabled:
+		precompute_instruments = parse_instruments(cp.get("precompute", "instruments"))
+		precompute_combinations = detector_combinations(
+			precompute_instruments,
+			cp.get("precompute", "combinations", fallback="all"),
+		)
+		precalc_len = cp.get("precompute", "precalc_len", fallback="438")
+		default_precalc_name = f"{''.join(precompute_instruments)}_paper_{precalc_len}_full"
+		combined_precalc_dir = abs_if_set(cp.get(
+			"precompute",
+			"precalc_dir",
+			fallback=os.path.join(output_root, "precalc", default_precalc_name),
+		))
+		configured_skymap_precalc_dir = abs_if_set(cp.get("skymap", "precalc_dir", fallback=""))
+		if configured_skymap_precalc_dir and configured_skymap_precalc_dir != combined_precalc_dir:
+			raise ValueError(
+				"[precompute] precalc_dir and [skymap] precalc_dir must match "
+				"when generating a combined DAG"
+			)
+		cp.set("skymap", "precalc_dir", combined_precalc_dir)
+		os.makedirs(combined_precalc_dir, exist_ok=True)
 	log("building HTCondor layers")
 
+	precompute_executable = executable("sph_skymap_precompute.py")
+	map_executable = executable("sph_skymap_from_calc_snr.py")
+	summary_executable = executable("sph_skymap_injection_summary.py")
 	with without_inherited_container():
+		if precompute_enabled and precompute_combinations:
+			precompute_condor_opts = dict(condor_opts)
+			for option, default in (
+				("request_cpus", "2"),
+				("request_memory", "6GB"),
+				("request_disk", "4GB"),
+			):
+				precompute_condor_opts[option] = cp.get("precompute", option, fallback=default)
+			precompute_layer = base_htcondor_layer(
+				# The RESCEU container transform resolves a direct host-side
+				# Python executable to the image's /usr/bin copy.  Pass the
+				# explicitly bound overlay script to the image's interpreter.
+				executable="/usr/bin/python3",
+				node_name="sph_skymap_precompute",
+				output_path=os.path.join(dag_dir, "sph_skymap_precompute"),
+				**precompute_condor_opts,
+			)
 		calc_layer = base_htcondor_layer(
 			executable="gstlal_inspiral_calc_snr",
 			node_name="gstlal_inspiral_calc_snr",
@@ -466,16 +441,20 @@ def main():
 			**condor_opts,
 		)
 		map_layer = base_htcondor_layer(
-			executable=executable("sph_skymap_from_calc_snr.py"),
+			executable="/usr/bin/python3",
 			node_name="sph_skymap_from_calc_snr",
 			output_path=os.path.join(dag_dir, "sph_skymap_from_calc_snr"),
 			**condor_opts,
 		)
-		bayestar_layer = base_htcondor_layer(
-			executable=executable("sph_bayestar_from_sqlite.py"),
-			node_name="sph_bayestar_from_sqlite",
-			output_path=os.path.join(dag_dir, "sph_bayestar_from_sqlite"),
-			**condor_opts,
+		summary_layer = (
+			base_htcondor_layer(
+				executable="/usr/bin/python3",
+				node_name="sph_skymap_injection_summary",
+				output_path=os.path.join(dag_dir, "sph_skymap_injection_summary"),
+				**condor_opts,
+			)
+			if summary_enabled
+			else None
 		)
 
 	channel_names = split_channels(cp.get("data", "channel_name", fallback=discovered.get("channel_name", "")))
@@ -483,28 +462,9 @@ def main():
 		raise ValueError("channel names were not configured or discovered")
 	log(f"using {len(channel_names)} channels: {', '.join(channel_names)}")
 	svd_banks = cp.get("data", "svd_bank", fallback="")
-	backend = skymap_backend(cp)
-	log(f"using skymap backend: {backend}")
-	write_coefficients = cp.getboolean("skymap", "write_coefficients", fallback=True)
-	log(f"writing coefficient FITS files: {write_coefficients}")
-	write_branch_maps = cp.getboolean("skymap", "write_branch_maps", fallback=True)
-	log(f"writing p/n branch FITS files: {write_branch_maps}")
-	write_png = cp.getboolean("skymap", "write_png", fallback=True)
-	log(f"writing PNG plots: {write_png}")
-	skymap_timing = cp.getboolean("skymap", "timing", fallback=False)
-	log(f"printing skymap timing: {skymap_timing}")
-	run_bayestar = cp.getboolean("bayestar", "enabled", fallback=False)
-	bayestar_write_png = cp.getboolean("bayestar", "write_png", fallback=True)
-	bayestar_database = ""
-	if run_bayestar:
-		bayestar_database = abs_if_set(cp.get("bayestar", "database", fallback="")) or configured_gstlal_database(cp)
-		bayestar_database = prepare_bayestar_sqlite(
-			bayestar_database,
-			os.path.join(bayestar_root, "input_with_f_final.sqlite"),
-			cp.get("bayestar", "f_final", fallback="1024"),
-		)
-		log(f"prepared BAYESTAR input SQLite: {bayestar_database}")
-		log(f"writing BAYESTAR PNG plots: {bayestar_write_png}")
+	paper_instruments = parse_instruments(cp.get("calc_snr", "instruments", fallback=""))
+	if paper_instruments:
+		log(f"paper SNR reconstruction will use all configured detectors: {', '.join(paper_instruments)}")
 	precalc_dir = abs_if_set(cp.get("skymap", "precalc_dir", fallback=""))
 	psd_xml = abs_if_set(cp.get("data", "reference_psd", fallback=discovered.get("reference_psd", "")))
 	global_injection_xml = abs_if_set(cp.get("injections", "injection_xml", fallback=discovered.get("injection_xml", "")))
@@ -517,9 +477,7 @@ def main():
 	calc_io_list = []
 	map_opts_list = []
 	map_io_list = []
-	bayestar_opts_list = []
-	bayestar_io_list = []
-	map_backend_counts = {}
+	summary_map_inputs = []
 
 	for row in manifest:
 		sim_id = row.get("simulation_id") or row.get("id")
@@ -527,6 +485,11 @@ def main():
 			raise ValueError("manifest row is missing simulation_id")
 		tag = f"sim{sim_id}"
 		calc_dir = os.path.join(calc_snr_root, tag)
+		# Use a per-event synthetic DAG product instead of the output directory
+		# itself.  gstlal.htcondor_helper connects layers with substring matching,
+		# so directory names such as sim191 and sim1915 otherwise form a false
+		# dependency.
+		calc_dag_product = os.path.join(calc_dir, ".dag_product")
 		os.makedirs(calc_dir, exist_ok=True)
 		fits = os.path.join(skymap_root, f"{tag}.fits")
 		fits_p = os.path.join(skymap_branch_root, f"{tag}_p.fits")
@@ -534,8 +497,7 @@ def main():
 		coeff_p = os.path.join(coeff_root, f"{tag}_coeffp.fits")
 		coeff_n = os.path.join(coeff_root, f"{tag}_coeffn.fits")
 		png = os.path.join(skymap_root, f"{tag}.png")
-		bayestar_fits = os.path.join(bayestar_root, f"{tag}_bayestar.fits")
-		bayestar_png = os.path.join(bayestar_root, f"{tag}_bayestar.png")
+		validation_report = os.path.join(validation_root, f"{tag}.json")
 
 		row_psd = abs_if_set(row.get("reference_psd", "")) or psd_xml
 		row_svd_bank = row.get("svd_bank", "") or svd_banks
@@ -544,6 +506,15 @@ def main():
 			raise ValueError(f"manifest row for simulation {sim_id} has no svd_bank")
 		if not row_channel_names:
 			raise ValueError(f"manifest row for simulation {sim_id} has no channel_name")
+		row_instruments = split_combo(row.get("instruments", "")) if row.get("instruments") else [
+			item.split("=", 1)[0] for item in row_channel_names
+		]
+		if paper_instruments:
+			row_instruments = paper_instruments
+			row_channel_names = select_channels(channel_names, row_instruments)
+			row_svd_bank = expand_svd_banks(row_svd_bank, row_instruments)
+		if len(row_instruments) < 2:
+			raise ValueError(f"simulation {sim_id} has fewer than two active detectors")
 		calc_opts = {
 			"--verbose": "",
 			"--data-source": cp.get("data", "data_source", fallback="frames"),
@@ -594,250 +565,154 @@ def main():
 			calc_inputs.append(veto_segments_file)
 
 		calc_opts_list.append(calc_opts)
-		calc_io_list.append({"inputs": calc_inputs, "outputs": [calc_dir]})
-
-		this_backend = row_skymap_backend(cp, backend, row.get("instruments", ""))
-		map_backend_counts[this_backend] = map_backend_counts.get(this_backend, 0) + 1
-		adaptive_row = (
-			this_backend == "coherent_likelihood"
-			and cp.getboolean("skymap", "adaptive", fallback=False)
-			and len(split_combo(row.get("instruments", ""))) > 1
-		)
+		calc_io_list.append({"inputs": calc_inputs, "outputs": [calc_dag_product]})
 
 		map_opts = {
+			"": map_executable,
 			"--calc-snr-dir": calc_dir,
 			"--output-fits": fits,
-			"--instruments": ",".join(split_combo(row.get("instruments", ""))),
+			"--output-fits-p": fits_p,
+			"--output-fits-n": fits_n,
+			"--output-coeff-p": coeff_p,
+			"--output-coeff-n": coeff_n,
+			"--output-png": png,
 			"--bank-number": row["bank_number"],
 			"--row-number": row["row_number"],
 			"--coinc-event-id": row.get("coinc_event_id", sim_id),
 			"--center-time": row["center_time"],
 			"--pre-trigger": row.get("pre_trigger", cp.get("skymap", "pre_trigger", fallback="0.12")),
 			"--precalc-len": cp.get("skymap", "precalc_len", fallback="438"),
-			"--sample-rate": cp.get("skymap", "sample_rate", fallback="2048"),
-			"--effective-sample-rate": cp.get("skymap", "effective_sample_rate", fallback="512"),
-			"--mode": cp.get("skymap", "mode", fallback="asd"),
+			"--instruments": ",".join(sorted(row_instruments)),
+			"--expected-snr": row.get("trigger_snr", ""),
+			"--expected-time": row.get("trigger_time", ""),
+			"--expected-phase": row.get("trigger_phase", ""),
+			"--max-snr-relative-error": cp.get("validation", "max_snr_relative_error", fallback="0.1"),
+			"--max-time-error-samples": cp.get("validation", "max_time_error_samples", fallback="1.0"),
+			"--max-phase-error": cp.get("validation", "max_phase_error", fallback="0.2"),
+			"--validation-report": validation_report,
 			"--ra-deg": row.get("ra_deg", ""),
 			"--dec-deg": row.get("dec_deg", ""),
 			"--contour": cp.get("skymap", "contour", fallback="50 90"),
+			"--timing": "",
 		}
-		map_inputs = [calc_dir]
-		map_outputs = [fits]
-		if write_png:
-			map_opts["--output-png"] = png
-			map_outputs.append(png)
-		if write_branch_maps and not adaptive_row:
-			map_opts["--output-fits-p"] = fits_p
-			map_opts["--output-fits-n"] = fits_n
-			map_outputs.extend([fits_p, fits_n])
-		if write_coefficients and not adaptive_row:
-			map_opts["--output-coeff-p"] = coeff_p
-			map_opts["--output-coeff-n"] = coeff_n
-			map_outputs.extend([coeff_p, coeff_n])
-		else:
-			map_opts["--no-output-coefficients"] = ""
-
-		if this_backend in ("direct_time_prior", "coherent_likelihood"):
-			if this_backend == "direct_time_prior":
-				map_opts["--direct-time-prior"] = ""
-				map_opts["--direct-smoothing-deg"] = cp.get("skymap", "direct_smoothing_deg", fallback="0.0")
-			else:
-				map_opts["--coherent-likelihood"] = ""
-				map_opts["--paper-fmin"] = cp.get("skymap", "paper_fmin", fallback="0.0")
-				map_opts["--paper-fmax"] = cp.get("skymap", "paper_fmax", fallback="512.0")
-				map_opts["--paper-autocorr-floor"] = cp.get("skymap", "paper_autocorr_floor", fallback="1e-6")
-				map_opts["--paper-snr-window"] = cp.get("skymap", "paper_snr_window", fallback="full")
-				map_opts["--amplitude-model"] = cp.get("skymap", "amplitude_model", fallback="paper_cross")
-				if cp.get("skymap", "peak_time_sigma", fallback="").strip():
-					map_opts["--peak-time-sigma"] = cp.get("skymap", "peak_time_sigma")
-					if cp.get("skymap", "peak_time_min_snr", fallback="").strip():
-						map_opts["--peak-time-min-snr"] = cp.get("skymap", "peak_time_min_snr")
-					if cp.get("skymap", "peak_time_min_peak_abs", fallback="").strip():
-						map_opts["--peak-time-min-peak-abs"] = cp.get("skymap", "peak_time_min_peak_abs")
-					if cp.get("skymap", "peak_time_min_prominence", fallback="").strip():
-						map_opts["--peak-time-min-prominence"] = cp.get("skymap", "peak_time_min_prominence")
-					if cp.get("skymap", "peak_time_uncertainty_model", fallback="").strip():
-						map_opts["--peak-time-uncertainty-model"] = cp.get("skymap", "peak_time_uncertainty_model")
-					if cp.get("skymap", "peak_time_reference_peak_abs", fallback="").strip():
-						map_opts["--peak-time-reference-peak-abs"] = cp.get("skymap", "peak_time_reference_peak_abs")
-					if cp.get("skymap", "peak_time_uncertainty_power", fallback="").strip():
-						map_opts["--peak-time-uncertainty-power"] = cp.get("skymap", "peak_time_uncertainty_power")
-						if cp.get("skymap", "peak_time_max_sigma", fallback="").strip():
-							map_opts["--peak-time-max-sigma"] = cp.get("skymap", "peak_time_max_sigma")
-					map_opts["--inclination-samples"] = cp.get("skymap", "inclination_samples", fallback="5")
-					map_opts["--polarization-samples"] = cp.get("skymap", "polarization_samples", fallback="4")
-				if cp.getboolean("skymap", "paper_flat_noise", fallback=False):
-					map_opts["--paper-flat-noise"] = ""
-				if cp.getboolean("skymap", "paper_delta_template", fallback=False):
-					map_opts["--paper-delta-template"] = ""
-				if cp.getboolean("skymap", "paper_no_shift_autocorr", fallback=False):
-					map_opts["--paper-no-shift-autocorr"] = ""
-				if adaptive_row:
-					map_opts["--adaptive"] = ""
-					map_opts["--adaptive-nside-stop"] = cp.get("skymap", "adaptive_nside_stop", fallback="256")
-					map_opts["--adaptive-refine-top-pixels"] = cp.get("skymap", "adaptive_refine_top_pixels", fallback="128")
-					map_opts["--adaptive-refine-probability"] = cp.get("skymap", "adaptive_refine_probability", fallback="0.0")
-					map_opts["--adaptive-max-evals"] = cp.get("skymap", "adaptive_max_evals", fallback="20000")
-					if cp.getboolean("skymap", "adaptive_refine_neighbors", fallback=False):
-						map_opts["--adaptive-refine-neighbors"] = ""
-			map_opts["--direct-score-scale"] = cp.get("skymap", "direct_score_scale", fallback="-1")
-			for option in (
-				"snr_ramp_low_snr",
-				"snr_ramp_high_snr",
-				"snr_ramp_two_ifo_cap",
-				"snr_ramp_multi_ifo_cap",
-			):
-				if cp.get("skymap", option, fallback="").strip():
-					map_opts["--" + option.replace("_", "-")] = cp.get("skymap", option)
-			map_opts["--isotropic-mixture"] = cp.get("skymap", "isotropic_mixture", fallback="0.0")
-			map_opts["--antenna-mixture"] = cp.get("skymap", "antenna_mixture", fallback="0.0")
-			map_opts["--direct-smoothing-deg"] = cp.get("skymap", "direct_smoothing_deg", fallback="0.0")
-			if row.get("snr"):
-				map_opts["--network-snr"] = row["snr"]
-			if cp.getboolean("skymap", "containment_calibration", fallback=False):
-				map_opts["--containment-calibration"] = ""
-				for option in (
-					"low_snr_threshold",
-					"low_snr_score_scale",
-					"low_snr_smoothing_deg",
-					"low_snr_isotropic_mixture",
-					"low_snr_antenna_mixture",
-					"high_snr_threshold",
-					"high_snr_score_scale",
-					"high_snr_smoothing_deg",
-					"high_snr_isotropic_mixture",
-					"high_snr_antenna_mixture",
-				):
-					if cp.get("skymap", option, fallback="").strip():
-						map_opts["--" + option.replace("_", "-")] = cp.get("skymap", option)
-			map_opts["--direct-nside"] = cp.get("skymap", "direct_nside", fallback="32")
-			map_opts["--time-prior-center"] = resolve_time_prior_center(cp, row)
-			map_opts["--time-prior-half-width"] = resolve_time_prior_half_width(cp, row)
-			if cp.get("skymap", "time_prior_step", fallback="").strip():
-				map_opts["--time-prior-step"] = cp.get("skymap", "time_prior_step")
-			if cp.get("skymap", "direct_coeff_lmax", fallback="").strip():
-				map_opts["--direct-coeff-lmax"] = cp.get("skymap", "direct_coeff_lmax")
-			if cp.get("skymap", "direct_coeff_log_floor", fallback="").strip():
-				map_opts["--direct-coeff-log-floor"] = cp.get("skymap", "direct_coeff_log_floor")
-			if row_psd:
-				map_opts["--psd-xml"] = row_psd
-				map_inputs.append(row_psd)
-		else:
-			if precalc_dir:
-				map_opts["--precalc-dir"] = precalc_dir
-				map_inputs.append(precalc_dir)
-			else:
-				map_opts["--psd-xml"] = row_psd
-				map_inputs.append(row_psd)
-			if cp.getboolean("skymap", "runtime_gmst_correction", fallback=False):
-				map_opts["--runtime-projection-gmst"] = ""
-				runtime_projection_mode = cp.get("skymap", "runtime_projection_mode", fallback="frame_only").strip().lower()
-				if runtime_projection_mode in ("frame_only", "rotation_only"):
-					map_opts["--runtime-frame-gmst-only"] = ""
-				elif runtime_projection_mode != "full":
-					raise ValueError("[skymap] runtime_projection_mode must be 'frame_only' or 'full'")
-				if cp.get("skymap", "runtime_projection_frame_gmst_scale", fallback="").strip():
-					map_opts["--runtime-projection-frame-gmst-scale"] = cp.get("skymap", "runtime_projection_frame_gmst_scale")
-				if cp.get("skymap", "time_prior_half_width", fallback="").strip():
-					map_opts["--time-prior-center"] = resolve_time_prior_center(cp, row)
-					map_opts["--time-prior-half-width"] = resolve_time_prior_half_width(cp, row)
+		if precalc_dir:
+			map_opts["--precalc-dir"] = precalc_dir
 		if row.get("start_idx"):
 			map_opts["--start-idx"] = row["start_idx"]
-		if skymap_timing:
-			map_opts["--timing"] = ""
-		boolean_map_flags = {
-			"--direct-time-prior",
-			"--coherent-likelihood",
-			"--paper-flat-noise",
-			"--paper-delta-template",
-				"--paper-no-shift-autocorr",
-			"--runtime-projection-gmst",
-			"--runtime-frame-gmst-only",
-			"--no-output-coefficients",
-			"--adaptive",
-			"--adaptive-refine-neighbors",
-			"--containment-calibration",
-			"--timing",
-		}
-		map_opts = {k: v for k, v in map_opts.items() if v != "" or k in boolean_map_flags}
+		map_opts = {k: v for k, v in map_opts.items() if v != ""}
+		map_opts["--timing"] = ""
 
+		map_inputs = [calc_dag_product]
+		if precalc_dir:
+			map_inputs.append(
+				os.path.join(
+					precalc_dir,
+					f".dag_ready_{''.join(sorted(row_instruments))}.token",
+				)
+				if precompute_enabled
+				else precalc_dir
+			)
 		map_opts_list.append(map_opts)
-		map_io_list.append({"inputs": map_inputs, "outputs": map_outputs})
-
-		if run_bayestar:
-			coinc_event_id = row.get("coinc_event_id", "")
-			if not coinc_event_id:
-				raise ValueError(f"manifest row for simulation {sim_id} has no coinc_event_id needed by BAYESTAR")
-			bayestar_opts = {
-				"--input-sqlite": bayestar_database,
-				"--calc-snr-dir": calc_dir,
-				"--coinc-event-id": coinc_event_id,
-				"--output-fits": bayestar_fits,
-				"--omp-num-threads": cp.get("bayestar", "omp_num_threads", fallback="").strip() or cp.get("condor", "request_cpus", fallback="1"),
-			}
-			if row_psd:
-				bayestar_opts["--psd-xml"] = row_psd
-			if bayestar_write_png:
-				bayestar_opts["--output-png"] = bayestar_png
-			for config_name, option in (
-				("f_low", "--f-low"),
-				("f_high_truncate", "--f-high-truncate"),
-				("waveform", "--waveform"),
-				("min_distance", "--min-distance"),
-				("max_distance", "--max-distance"),
-				("prior_distance_power", "--prior-distance-power"),
-				("rescale_loglikelihood", "--rescale-loglikelihood"),
-				("loglevel", "--loglevel"),
-				("snr_series_half_width", "--snr-series-half-width"),
-			):
-				if cp.get("bayestar", config_name, fallback="").strip():
-					bayestar_opts[option] = cp.get("bayestar", config_name)
-			if cp.getboolean("bayestar", "disable_snr_series", fallback=False):
-				bayestar_opts["--disable-snr-series"] = ""
-			if cp.getboolean("bayestar", "keep_going", fallback=True):
-				bayestar_opts["--keep-going"] = ""
-			bayestar_opts_list.append(bayestar_opts)
-			bayestar_outputs = [bayestar_fits]
-			if bayestar_write_png:
-				bayestar_outputs.append(bayestar_png)
-			bayestar_inputs = [bayestar_database, calc_dir]
-			if row_psd:
-				bayestar_inputs.append(row_psd)
-			bayestar_io_list.append({"inputs": bayestar_inputs, "outputs": bayestar_outputs})
+		summary_map_inputs.append(fits)
+		map_io_list.append({
+			"inputs": map_inputs,
+			"outputs": [
+				fits,
+				fits_p,
+				fits_n,
+				coeff_p,
+				coeff_n,
+				png,
+				validation_report,
+			],
+		})
 	log(f"prepared {len(calc_opts_list)} gstlal_inspiral_calc_snr jobs")
 	log(f"prepared {len(map_opts_list)} sph_skymap_from_calc_snr jobs")
-	if run_bayestar:
-		log(f"prepared {len(bayestar_opts_list)} sph_bayestar_from_sqlite jobs")
-	log("skymap jobs by backend: " + ", ".join(f"{name}={count}" for name, count in sorted(map_backend_counts.items())))
 
 	log("writing DAG and submit files")
+	if precompute_enabled and precompute_combinations:
+		precalc_dir = cp.get("skymap", "precalc_dir")
+		for combo in precompute_combinations:
+			precompute_opts = {
+				"": precompute_executable,
+				"--output-dir": precalc_dir,
+				"--instruments": ",".join(precompute_instruments),
+				"--combination": combo,
+				"--precalc-len": cp.get("precompute", "precalc_len", fallback="438"),
+				"--delta-t": cp.get("precompute", "delta_t", fallback=str(1.0 / 2048.0)),
+			}
+			if cp.getboolean("precompute", "reuse_existing", fallback=True):
+				precompute_opts["--reuse-existing"] = ""
+			if cp.getboolean("precompute", "force", fallback=False):
+				precompute_opts["--force"] = ""
+			precompute_opts_list.append(precompute_opts)
+			precompute_io_list.append({
+				"inputs": [],
+				"outputs": [os.path.join(precalc_dir, f".dag_ready_{combo}.token")],
+			})
+		precompute_layer.batch_set_arguments(precompute_opts_list, list_of_io=precompute_io_list)
 	calc_layer.batch_set_arguments(calc_opts_list, list_of_io=calc_io_list)
 	map_layer.batch_set_arguments(map_opts_list, list_of_io=map_io_list)
-	if run_bayestar:
-		bayestar_layer.batch_set_arguments(bayestar_opts_list, list_of_io=bayestar_io_list)
+	if summary_layer is not None:
+		summary_opts = {
+			"": summary_executable,
+			# Do not use a DAG macro named "manifest": HTCondor reserves
+			# "manifest" as a boolean submit command.
+			"--input-manifest": discovered.get(
+				"manifest",
+				abs_if_set(cp.get("injections", "manifest", fallback="")),
+			),
+			"--skymap-dir": skymap_root,
+			"--output-dir": summary_root,
+		}
+		summary_layer.batch_set_arguments(
+			[summary_opts],
+			list_of_io=[{
+				"inputs": summary_map_inputs,
+				"outputs": [
+					os.path.join(summary_root, "summary.csv"),
+					os.path.join(summary_root, "containment_summary.txt"),
+					os.path.join(summary_root, "fig3_pp_plot.png"),
+					os.path.join(summary_root, "fig4_searched_area.png"),
+					os.path.join(summary_root, "fig90_searched_over_area90.png"),
+				],
+			}],
+		)
 
 	dag = baseDAG(dag_dir=dag_dir, dag_filename=cp.get("workflow", "dag_filename", fallback="injection_skymaps.dag"))
+	precompute_dag_layer = None
+	if precompute_enabled and precompute_combinations:
+		precompute_dag_layer = dag.add_layer(
+			layer=precompute_layer,
+			category="sph_skymap_precompute",
+			retries=cp.getint("precompute", "retries", fallback=cp.getint("workflow", "retries", fallback=1)),
+		)
 	calc_dag_layer = dag.add_layer(
 		layer=calc_layer,
 		category="gstlal_inspiral_calc_snr",
 		retries=cp.getint("workflow", "retries", fallback=1),
 	)
-	dag.add_layer(
+	map_parents = [calc_dag_layer]
+	if precompute_dag_layer is not None:
+		map_parents.append(precompute_dag_layer)
+	map_dag_layer = dag.add_layer(
 		layer=map_layer,
-		parents=[calc_dag_layer],
+		parents=map_parents,
 		category="sph_skymap_from_calc_snr",
 		retries=cp.getint("workflow", "retries", fallback=1),
 	)
-	if run_bayestar:
+	if summary_layer is not None:
 		dag.add_layer(
-			layer=bayestar_layer,
-			parents=[calc_dag_layer],
-			category="sph_bayestar_from_sqlite",
-			retries=cp.getint("bayestar", "retries", fallback=cp.getint("workflow", "retries", fallback=1)),
+			layer=summary_layer,
+			parents=[map_dag_layer],
+			category="sph_skymap_injection_summary",
+			retries=cp.getint("workflow", "retries", fallback=1),
 		)
 	dag.write()
 
 	print("Wrote DAG:", os.path.join(dag_dir, dag.dag_filename))
+	if precompute_enabled:
+		print("Precompute nodes:", len(precompute_combinations), ", ".join(precompute_combinations))
 	print("Submit with:")
 	print("  cd", dag_dir)
 	print("  condor_submit_dag", dag.dag_filename)

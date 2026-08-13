@@ -1,6 +1,8 @@
 *.o
 *.la
 *.lo
+*.py[cod]
+__pycache__/
 *.log
 *.trs
 .deps
@@ -44,6 +46,7 @@ test/deriv_validate
 test/extremize_validate
 test/gsl_validate
 test/product_validate
+test/paper_validate
 test/rotation_validate
 test/s2kit_validate
 test/sh_series_io_validate
