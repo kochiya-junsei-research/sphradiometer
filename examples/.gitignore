@@ -1,0 +1,13 @@
+work/
+outputs/
+logs/
+*.dag.*
+*.sub
+*.out
+*.err
+*.log
+*.fits
+*.png
+*.sqlite
+*.gwf
+frame.cache

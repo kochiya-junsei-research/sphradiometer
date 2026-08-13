@@ -1,0 +1,107 @@
+# Copy this file to a work directory and replace every /path/to entry.
+# The section names and keys follow gstlal_generate_inspiral_pipe_dag.
+
+[general_settings]
+group_user = YOUR_USER
+accounting_group = ligo.dev.o4.cbc.explore.test
+cluster = resceubbc
+webdir = /path/to/public_html/o2_sphradiometer
+start = 1186624818
+end = 1187312718
+gracedb_server = https://gracedb.ligo.org/api/
+search_observing_run = O2
+search_chunk =
+injection_only_reference_run_config =
+container_bind_paths = /home,/data
+
+[data_settings]
+clustering = True
+segment_server = https://segments.igwn.org
+segment_min_length = 512
+ac_length = "0:15:701,15:1e6:351"
+min_ifo = 1
+psd_fft_length = 32
+segment_trim = 0
+frame_cache_file = /path/to/frame.cache
+injection_timeslide_file =
+background_timeslide_file =
+combined_timeslide_file =
+segments_xml_file =
+CAT1_vetoes_xml_file =
+vetoes_xml_file =
+epnfs = False
+use_osdf_frames = False
+mass_model = uniform-template
+mass_model_file =
+[[detectors]]
+  [[[H1]]]
+  frame_type = H1_GWOSC_O2_4KHZ_R1
+  channel_name = GWOSC-4KHZ_R1_STRAIN
+  segment_name = H1:DMT-ANALYSIS_READY:1
+  [[[L1]]]
+  frame_type = L1_GWOSC_O2_4KHZ_R1
+  channel_name = GWOSC-4KHZ_R1_STRAIN
+  segment_name = L1:DMT-ANALYSIS_READY:1
+  [[[V1]]]
+  frame_type = V1_GWOSC_O2_4KHZ_R1
+  channel_name = GWOSC-4KHZ_R1_STRAIN
+  segment_name = V1:ITF_SCIENCE:1
+[[veto_definer]]
+file = /path/to/O2-veto-definer.xml
+git_repo =
+branch_path =
+
+[template_bank_settings]
+high_frequency_cutoff = 1024.0
+samples_max_64 = 2048
+samples_max_256 = 2048
+samples_max = 4096
+fmax = 1024
+tolerance = 0.9999
+combined_bank = /path/to/BNS-template-bank.xml.gz
+[[approximants]]
+TaylorF2 = 0.00:1000.0
+[[template_banks]]
+  [[[BNS]]]
+  bank_file = /path/to/BNS-template-bank.xml.gz
+  num_banks = 3
+  num_chi_bins = 1
+  overlap = 50
+  flow = 15.0
+  num_split_templates = 334
+  samples_min = 2048
+  dtdphi_file =
+
+[injection_settings]
+combined_injection_file =
+single_injection_file = False
+injection_str_file =
+signal_sampling_method = old
+[[injections]]
+  [[[BNS]]]
+  m_distr = componentMass
+  min_mass1 = 1.08
+  max_mass1 = 1.58
+  min_mass2 = 1.08
+  max_mass2 = 1.58
+  gps_start_time = 1186624818
+  gps_end_time = 1187312718
+  enable_spin = False
+  aligned = True
+  min_spin1 = 0
+  max_spin1 = 0
+  min_spin2 = 0
+  max_spin2 = 0
+  dchirp_distr = uniform
+  min_distance = 20000
+  max_distance = 200000
+  waveform = TaylorT4threePointFivePN
+  f_lower = 15
+  i_distr = uniform
+  l_distr = random
+  t_distr = uniform
+  time_step = 120
+  time_interval = 1
+  taper_injection = startend
+  seed = 16893
+  output = o2_bns_injections.xml
