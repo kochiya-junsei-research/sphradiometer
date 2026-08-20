@@ -64,6 +64,9 @@ Package: python3-sphradiometer
 Architecture: any
 Depends: ${python3:Depends},
  libsphradiometer (= ${binary:Version}),
+ python3-configobj,
+ python3-gwdatafind,
+ python3-gwsegs,
  python3-healpy (>= @MIN_HEALPY_VERSION@),
  python3-lal (>= @MIN_LAL_VERSION@),
  python3-ligolw,

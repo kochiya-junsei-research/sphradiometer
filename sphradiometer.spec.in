@@ -66,6 +66,9 @@ This package provides example programs demonstrating libsphradiometer.
 Summary:	Omni-directional broadband aperture synthesis imaging library.
 Requires:	lib%{shortname} = %{version}
 Requires:	python3 >= @MIN_PYTHON_VERSION@
+Requires:	python%{python3_pkgversion}-configobj
+Requires:	python%{python3_pkgversion}-gwdatafind
+Requires:	python%{python3_pkgversion}-gwsegs
 # FIXME:  redhat is too old to ask it to provide useful minimum versions.
 # we have to just live with whatever there is and hope people don't run
 # code that needs something up-to-date.  therefore, most dependencies don't
