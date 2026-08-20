@@ -6,6 +6,7 @@ import configparser
 import csv
 import importlib.util
 import itertools
+import json
 import os
 import re
 import shutil
@@ -346,7 +347,7 @@ def main():
 	skymap_branch_root = os.path.join(output_root, "skymap_branch")
 	coeff_root = os.path.join(output_root, "coeff")
 	validation_root = os.path.join(output_root, "validation")
-	summary_root = os.path.join(output_root, "summary")
+	summary_root = abs_if_set(cp.get("summary", "output_dir", fallback="")) or os.path.join(output_root, "summary")
 	log(f"reading config: {os.path.abspath(args.config)}")
 	log(f"DAG directory: {dag_dir}")
 
@@ -385,6 +386,22 @@ def main():
 		default_request_memory="4GB",
 		default_request_disk="4GB",
 	)
+	preparation_enabled = cp.has_section("preparation") and cp.getboolean(
+		"preparation", "enabled", fallback=False
+	)
+	preparation = {}
+	if preparation_enabled:
+		preparation_path = abs_if_set(cp.get("preparation", "manifest"))
+		if not preparation_path:
+			raise ValueError("[preparation] enabled=true requires manifest")
+		with open(preparation_path, encoding="utf-8") as stream:
+			preparation = json.load(stream)
+		log(
+			"DAG preparation enabled: "
+			f"{len(preparation['reference_psds'])} reference PSD jobs, "
+			f"one median PSD job, {len(preparation['banks'])} bank-split jobs, "
+			f"and {len(preparation['svd_banks'])} SVD jobs"
+		)
 	precompute_enabled = cp.has_section("precompute") and cp.getboolean("precompute", "enabled", fallback=True)
 	precompute_layer = None
 	precompute_combinations = []
@@ -414,9 +431,43 @@ def main():
 	log("building HTCondor layers")
 
 	precompute_executable = executable("sph_skymap_precompute.py")
+	calc_wrapper_executable = executable("sph_gstlal_inspiral_calc_snr.py")
+	install_prefix = abs_if_set(cp.get("condor", "install_prefix"))
+	calc_snr_executable = os.path.join(install_prefix, "bin", "gstlal_inspiral_calc_snr")
+	if not os.path.isfile(calc_snr_executable):
+		calc_snr_executable = shutil.which("gstlal_inspiral_calc_snr") or calc_snr_executable
 	map_executable = executable("sph_skymap_from_calc_snr.py")
 	summary_executable = executable("sph_skymap_injection_summary.py")
+	reference_psd_layer = None
+	median_psd_layer = None
+	bank_split_layer = None
+	svd_layer = None
 	with without_inherited_container():
+		if preparation_enabled:
+			reference_psd_layer = base_htcondor_layer(
+				executable="gstlal_reference_psd",
+				node_name="gstlal_reference_psd",
+				output_path=os.path.join(dag_dir, "gstlal_reference_psd"),
+				**condor_opts,
+			)
+			median_psd_layer = base_htcondor_layer(
+				executable="gstlal_median_of_psds",
+				node_name="gstlal_median_of_psds",
+				output_path=os.path.join(dag_dir, "gstlal_median_of_psds"),
+				**condor_opts,
+			)
+			bank_split_layer = base_htcondor_layer(
+				executable="gstlal_bank_splitter",
+				node_name="gstlal_bank_splitter",
+				output_path=os.path.join(dag_dir, "gstlal_bank_splitter"),
+				**condor_opts,
+			)
+			svd_layer = base_htcondor_layer(
+				executable="gstlal_svd_bank",
+				node_name="gstlal_svd_bank",
+				output_path=os.path.join(dag_dir, "gstlal_svd_bank"),
+				**condor_opts,
+			)
 		if precompute_enabled and precompute_combinations:
 			precompute_condor_opts = dict(condor_opts)
 			for option, default in (
@@ -435,7 +486,7 @@ def main():
 				**precompute_condor_opts,
 			)
 		calc_layer = base_htcondor_layer(
-			executable="gstlal_inspiral_calc_snr",
+			executable="/usr/bin/python3",
 			node_name="gstlal_inspiral_calc_snr",
 			output_path=os.path.join(dag_dir, "gstlal_inspiral_calc_snr"),
 			**condor_opts,
@@ -479,6 +530,86 @@ def main():
 	map_io_list = []
 	summary_map_inputs = []
 
+	if preparation_enabled:
+		reference_opts_list = []
+		reference_io_list = []
+		reference_outputs = []
+		for item in preparation["reference_psds"]:
+			output = abs_if_set(item["output"])
+			reference_outputs.append(output)
+			reference_opts_list.append({
+				"--gps-start-time": item["start"],
+				"--gps-end-time": item["end"],
+				"--data-source": cp.get("data", "data_source", fallback="frames"),
+				"--channel-name": f"{item['ifo']}={parse_ifo_assignments(','.join(channel_names))[item['ifo']]}",
+				"--psd-fft-length": cp.get("data", "psd_fft_length", fallback="32"),
+				"--frame-segments-name": cp.get("data", "segments_name", fallback="datasegments"),
+				"--sample-rate": "4096",
+				"--frame-cache": frame_cache,
+				"--frame-segments-file": segments_xml,
+				"--write-psd": output,
+			})
+			reference_io_list.append({
+				"inputs": [frame_cache, segments_xml],
+				"outputs": [output],
+			})
+		median_output = abs_if_set(preparation["median_psd"])
+		median_psd_layer.batch_set_arguments(
+			[{"": reference_outputs, "--output-name": median_output}],
+			list_of_io=[{"inputs": reference_outputs, "outputs": [median_output]}],
+		)
+		split_opts_list = []
+		split_io_list = []
+		svd_opts_list = []
+		svd_io_list = []
+		for ifo in sorted(preparation["banks"]):
+			bank = abs_if_set(preparation["banks"][ifo])
+			split_bank = abs_if_set(preparation["split_banks"][ifo])
+			split_cache = abs_if_set(preparation["split_caches"][ifo])
+			svd_bank = abs_if_set(preparation["svd_banks"][ifo])
+			split_opts_list.append({
+				"": bank,
+				"--output-path": os.path.dirname(split_bank),
+				"--output-cache": split_cache,
+				"--n": "1",
+				"--overlap": "0",
+				"--sort-by": "mchirp",
+				"--instrument": ifo,
+				"--approximant": "0:100:TaylorF2",
+				"--f-low": "15",
+				"--max-f-final": "2048",
+			})
+			split_io_list.append({
+				"inputs": [bank],
+				"outputs": [split_bank, split_cache],
+			})
+			svd_opts_list.append({
+				"--identity-transform": "",
+				"--flow": "15",
+				"--sample-rate": "4096",
+				"--clipleft": "0",
+				"--clipright": "0",
+				"--samples-min": "2048",
+				"--samples-max-256": "2048",
+				"--samples-max-64": "2048",
+				"--samples-max": "4096",
+				"--autocorrelation-length": "701",
+				"--bank-id": "0_0",
+				"--ortho-gate-fap": "0.5",
+				"--reference-psd": median_output,
+				"--template-bank": split_bank,
+				"--write-svd-bank": svd_bank,
+			})
+			svd_io_list.append({
+				"inputs": [median_output, split_bank],
+				"outputs": [svd_bank],
+			})
+		reference_psd_layer.batch_set_arguments(
+			reference_opts_list, list_of_io=reference_io_list
+		)
+		bank_split_layer.batch_set_arguments(split_opts_list, list_of_io=split_io_list)
+		svd_layer.batch_set_arguments(svd_opts_list, list_of_io=svd_io_list)
+
 	for row in manifest:
 		sim_id = row.get("simulation_id") or row.get("id")
 		if not sim_id:
@@ -516,6 +647,7 @@ def main():
 		if len(row_instruments) < 2:
 			raise ValueError(f"simulation {sim_id} has fewer than two active detectors")
 		calc_opts = {
+			"": [calc_wrapper_executable, calc_snr_executable],
 			"--verbose": "",
 			"--data-source": cp.get("data", "data_source", fallback="frames"),
 			"--gps-start-time": row["gps_start_time"],
@@ -557,6 +689,7 @@ def main():
 			segments_xml,
 			row_psd,
 		]
+		calc_inputs.extend(parse_ifo_assignments(row_svd_bank).values())
 		if row_injection_xml:
 			calc_inputs.append(row_injection_xml)
 		if time_slide_file:
@@ -680,6 +813,30 @@ def main():
 		)
 
 	dag = baseDAG(dag_dir=dag_dir, dag_filename=cp.get("workflow", "dag_filename", fallback="injection_skymaps.dag"))
+	svd_dag_layer = None
+	if preparation_enabled:
+		reference_psd_dag_layer = dag.add_layer(
+			layer=reference_psd_layer,
+			category="gstlal_reference_psd",
+			retries=cp.getint("workflow", "retries", fallback=1),
+		)
+		bank_split_dag_layer = dag.add_layer(
+			layer=bank_split_layer,
+			category="gstlal_bank_splitter",
+			retries=cp.getint("workflow", "retries", fallback=1),
+		)
+		median_psd_dag_layer = dag.add_layer(
+			layer=median_psd_layer,
+			parents=[reference_psd_dag_layer],
+			category="gstlal_median_of_psds",
+			retries=cp.getint("workflow", "retries", fallback=1),
+		)
+		svd_dag_layer = dag.add_layer(
+			layer=svd_layer,
+			parents=[median_psd_dag_layer, bank_split_dag_layer],
+			category="gstlal_svd_bank",
+			retries=cp.getint("workflow", "retries", fallback=1),
+		)
 	precompute_dag_layer = None
 	if precompute_enabled and precompute_combinations:
 		precompute_dag_layer = dag.add_layer(
@@ -689,6 +846,7 @@ def main():
 		)
 	calc_dag_layer = dag.add_layer(
 		layer=calc_layer,
+		parents=[svd_dag_layer] if svd_dag_layer is not None else None,
 		category="gstlal_inspiral_calc_snr",
 		retries=cp.getint("workflow", "retries", fallback=1),
 	)

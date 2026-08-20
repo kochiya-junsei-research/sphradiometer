@@ -6,6 +6,7 @@ bin_PROGRAMS = \
 
 dist_bin_SCRIPTS = \
 	skymap_workflow/sph_skymap_common.py \
+	skymap_workflow/sph_gstlal_inspiral_calc_snr.py \
 	skymap_workflow/sph_skymap_from_calc_snr.py \
 	skymap_workflow/sph_skymap_injection_pipe.py \
 	skymap_workflow/sph_skymap_injection_summary.py \

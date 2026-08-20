@@ -21,9 +21,15 @@ EXTRA_DIST = \
 	examples/02_gaussian_exact_template/inputs/V1-one-template-bank.xml.gz \
 	examples/02_gaussian_exact_template/inputs/one-injection.xml \
 	examples/03_o2_population/README.md \
+	examples/03_o2_population/generate.sh \
+	examples/03_o2_population/normalize_dag_node_names.py \
 	examples/03_o2_population/prepare.sh \
+	examples/03_o2_population/prepare_inputs.py \
 	examples/03_o2_population/o2_population.ini.example \
 	examples/03_o2_population/REFERENCE_RUN.md \
+	examples/03_o2_population/inputs/H1-one-template-bank.xml.gz \
+	examples/03_o2_population/inputs/L1-one-template-bank.xml.gz \
+	examples/03_o2_population/inputs/V1-one-template-bank.xml.gz \
 	examples/04_existing_gstlal_run/README.md
 
 SUBDIRS = src debian test

@@ -9,8 +9,9 @@ user-selected work directory and are not stored in this repository.
 2. `02_gaussian_exact_template`: one injection in Gaussian noise. The SVD
    bank uses `gstlal_svd_bank --identity-transform`, so the injection and
    filtering template are the same bank row.
-3. `03_o2_population`: full O2 injection/recovery/localization study, using
-   `gstlal_generate_inspiral_pipe_dag` for the standard GstLAL machinery.
+3. `03_o2_population`: controlled population injections added directly to
+   public O2 strain, followed by complex-SNR reconstruction and localization;
+   this is not a GstLAL search.
 4. `04_existing_gstlal_run`: attach localization to a completed GstLAL run.
 
 Frames, full banks, PSD collections, precomputed kernels, databases, and
@@ -28,8 +29,9 @@ export LD_LIBRARY_PATH="$HOME/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 For Condor, `$HOME/local` and the work directory must be mounted at the same
-paths on every execute node. The submit files propagate these three paths.
-They contain no `MY.SingularityImage`, `SINGULARITY_BINDPATH`, or
+paths on every execute node. The submit files propagate those paths together
+with `GST_PLUGIN_PATH`, `GI_TYPELIB_PATH`, and `LAL_DATA_PATH`, all derived
+from the configured prefix. They contain no `MY.SingularityImage`, `SINGULARITY_BINDPATH`, or
 `APPTAINER_BINDPATH` when `container_mode = none`.
 
 DAG node names start with the executable name, for example

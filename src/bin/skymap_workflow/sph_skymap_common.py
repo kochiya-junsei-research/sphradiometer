@@ -57,8 +57,11 @@ def condor_options_from_config(cp, dag_dir, default_request_cpus="1", default_re
 	]
 	if install_prefix:
 		env.extend((
-			f"PATH={os.path.join(install_prefix, 'bin')}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-			f"LD_LIBRARY_PATH={os.path.join(install_prefix, 'lib')}:{_without_container_paths(os.environ.get('LD_LIBRARY_PATH', ''))}",
+			f"PATH={os.path.join(install_prefix, 'bin')}:/usr/local/bin:/usr/bin:/bin",
+			f"LD_LIBRARY_PATH={os.path.join(install_prefix, 'lib')}",
+			f"GST_PLUGIN_PATH={os.path.join(install_prefix, 'lib', 'gstreamer-1.0')}",
+			f"GI_TYPELIB_PATH={os.path.join(install_prefix, 'lib', 'girepository-1.0')}",
+			f"LAL_DATA_PATH={os.path.join(install_prefix, 'share', 'lalsimulation')}",
 		))
 	if python_site_packages:
 		env.append(f"PYTHONPATH={python_site_packages}")
